@@ -174,6 +174,15 @@ flowchart TD
      - Inversión visual: sección de actuadores ubicada en la parte superior para acceso rápido a botones de bomba, nebulizador y Parada de Emergencia (E-STOP).
   6. **Aislamiento Multi-Tenant:**
      - Funciones `getFirebaseUserKey()` y `getFirebaseUrl()` para aislar la telemetría según el usuario logueado en sesión.
+  7. **Landing Page y Vitrina Tecnológica (`pages/Landing.jsx`):**
+     - Carrusel botánico interactivo con video MP4 en bucle continuo (`crop-gemelo3d.mp4`) y póster de alta definición que muestra el gemelo 3D rotando en tiempo real.
+     - Sincronización en vivo entre el slide activo del carrusel, las métricas fisiológicas y la barra de estado de cultivo.
+     - Tipografía y proporciones equilibradas (`text-lg sm:text-xl font-bold`) con insignias verdes ancladas y centradas simétricamente.
+     - Botón de exploración con micro-animación de latido pulsante (`animate-heartbeat`), insignias de confianza y descarga directa del APK Android.
+     - Pie de página institucional centrado con autoría (Alexander Cortés - Angelo Zamora, INACAP 2026).
+  8. **Enrutamiento Inteligente con Redirección de Sesión (`App.jsx`):**
+     - `RootRoute` en `/`: Si el operador posee sesión activa (token JWT), es redirigido inmediatamente y sin fricción al `/dashboard`; de lo contrario, muestra el Landing Page.
+     - Ruta pública `/landing` para consulta libre sin cerrar sesión y ruta protegida `/dashboard` con `ProtectedRoute`.
 
 ---
 
