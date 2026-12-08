@@ -33,7 +33,7 @@
 const char*  WIFI_SSID   = "Wokwi-GUEST"; // Nombre de la red Wi-Fi (2.4 GHz en placa física)
 const char*  WIFI_PASS   = "";            // Contraseña de la red Wi-Fi
 const String BACKEND_URL = "https://smart-garden-api-django.vercel.app/api/iot/telemetry/";
-const char*  IOT_API_KEY = "pziP3UQnhEHCgSuvc7BVdXbF29JwMOe8"; // Clave enviada en X-API-Key
+const char*  IOT_API_KEY = "TU_API_KEY"; // Clave enviada en X-API-Key
 
 // --- CONFIGURACIÓN PANTALLA OLED SSD1306 (Bus I2C: SDA=GPIO21, SCL=GPIO22) ---
 #define SCREEN_WIDTH  128  // Ancho en píxeles
