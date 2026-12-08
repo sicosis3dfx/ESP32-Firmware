@@ -1,77 +1,85 @@
 /*
  * ============================================================================
- * SMARTGARDEN IoT — FIRMWARE NODO ESP32 (Bidireccional + Buffer Offline)
+ * SMARTGARDEN IoT — FIRMWARE NODO ESP32 (Optimizado: Envío por Cambio + HTTP/1.0)
  * ============================================================================
- * Descripción general:
- *   1. Mide 4 variables: temperatura, humedad ambiente, humedad de suelo y luz.
- *   2. Opera de forma autónoma con histéresis en bomba de agua y nebulizador.
- *   3. Recibe comandos remotos desde Django/Web/App (bomba, nebulizador,
- *      paro de emergencia E-STOP y retorno a modo automático) y confirma
- *      su ejecución mediante ACK.
- *   4. Almacena temporalmente hasta 15 lecturas en un buffer circular en RAM
- *      si se pierde el Wi-Fi o falla el servidor, sincronizándolas al reconectar.
- *   5. Muestra sensores, actuadores, estado Wi-Fi, E-STOP y cola offline en OLED.
+ * Funcionalidades implementadas:
+ *   1. Lectura calibrada cada 1 s de 4 variables: temperatura, humedad ambiente,
+ *      humedad de suelo y luz solar.
+ *   2. Envío inmediato de telemetría al detectar cambios relevantes en sensores
+ *      o actuadores (cooldown mínimo de 1.2 s), manteniendo latido periódico
+ *      cada 5 s si no hay variaciones.
+ *   3. Control autónomo con histéresis para bomba de agua y nebulizador,
+ *      con protección ante fallo del sensor DHT11 (fail-safe).
+ *   4. Control bidireccional estable (polling cada 2.5 s) mediante
+ *      GET /api/iot/commands/, evitando consultas GET redundantes justo después
+ *      de un POST exitoso, con confirmación ACK y eco inmediato hacia Supabase.
+ *   5. Peticiones HTTPS sobre HTTP/1.0 con Connection: close y cierre
+ *      explícito de socket (client.stop()) para estabilidad TLS en Velxio.
+ *   6. Buffer circular FIFO en RAM (15 lecturas) para operar sin conexión
+ *      y sincronizar automáticamente al recuperar el Wi-Fi.
  * ============================================================================
  */
 
 // --- LIBRERÍAS REQUERIDAS ---
 #include <Wire.h>              // Comunicación I2C para la pantalla OLED
-#include <Adafruit_GFX.h>      // Librería gráfica base (texto, fuentes, coordenadas)
-#include <Adafruit_SSD1306.h>  // Controlador de la pantalla OLED SSD1306 (128x64)
-#include <DHT.h>               // Lectura del sensor digital de temp/humedad (DHT11)
-#include <WiFi.h>              // Gestión de conectividad Wi-Fi en el ESP32
-#include <HTTPClient.h>        // Cliente HTTP/HTTPS para peticiones POST
-#include <WiFiClientSecure.h>  // Capa de transporte segura TLS/SSL (HTTPS)
+#include <Adafruit_GFX.h>      // Motor gráfico base (texto, fuentes, coordenadas)
+#include <Adafruit_SSD1306.h>  // Driver para pantalla OLED SSD1306 (128x64)
+#include <DHT.h>               // Lectura del sensor digital DHT11
+#include <WiFi.h>              // Gestión de conectividad Wi-Fi en ESP32
+#include <HTTPClient.h>        // Cliente HTTP/HTTPS para GET y POST
+#include <WiFiClientSecure.h>  // Transporte seguro TLS/SSL hacia Vercel
 
 // --- INTERRUPTORES DE ENTORNO ---
-// true  = Usa constantes de calibración para el simulador Velxio.
+// true  = Usa constantes de calibración del simulador Velxio.
 // false = Usa constantes de calibración para los sensores físicos reales.
 #define MODO_SIMULADOR    true
 
-// true  = Muestra valores crudos (RAW) del ADC en Serial y desactiva envíos HTTP.
-// false = Modo operativo normal (telemetría JSON + comandos remotos).
+// true  = Imprime valores crudos (RAW) del ADC en Serial y pausa envíos HTTP.
+// false = Operación normal (telemetría, comandos remotos y sincronización).
 #define DEBUG_CALIBRACION false
 
-// --- CONFIGURACIÓN DE RED Y BACKEND ---
-const char*  WIFI_SSID     = "Wokwi-GUEST"; // Red Wi-Fi (2.4 GHz en placa física)
-const char*  WIFI_PASS     = "";            // Contraseña Wi-Fi
+// --- CONFIGURACIÓN DE RED, NODO Y BACKEND ---
+const char*  WIFI_SSID     = "Wokwi-GUEST";     // Red Wi-Fi (usar 2.4 GHz en placa física)
+const char*  WIFI_PASS     = "";                // Contraseña Wi-Fi
+const String NODO_ID       = "nodo_central_01"; // Debe coincidir con core_gardenmodule.nodo_id
 const String BACKEND_BASE  = "https://smart-garden-api-django.vercel.app";
-const String TELEMETRY_URL = BACKEND_BASE + "/api/iot/telemetry/"; // Endpoint de ingesta
-const char*  IOT_API_KEY   = "TU_API_KEY";   // Clave para cabecera X-API-Key
+const String TELEMETRY_URL = BACKEND_BASE + "/api/iot/telemetry/";
+const String COMMANDS_URL  = BACKEND_BASE + "/api/iot/commands/?nodo=" + NODO_ID;
+const char*  IOT_API_KEY   = "TU_IOT_API_KEY"; // Cabecera X-API-Key
 
-// --- CONFIGURACIÓN PANTALLA OLED SSD1306 (Bus I2C: SDA=GPIO21, SCL=GPIO22) ---
-#define SCREEN_WIDTH  128  // Ancho de pantalla en píxeles
-#define SCREEN_HEIGHT 64   // Alto de pantalla en píxeles
-#define OLED_RESET    -1   // -1 = comparte pin de reset con el microcontrolador
+// --- CONFIGURACIÓN OLED SSD1306 (Bus I2C: SDA=GPIO21, SCL=GPIO22) ---
+#define SCREEN_WIDTH  128  // Ancho en píxeles
+#define SCREEN_HEIGHT 64   // Alto en píxeles
+#define OLED_RESET    -1   // -1 indica pin de reset compartido con el ESP32
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
 
 // --- 1. DEFINICIÓN DE PINES SEGUROS (ESP32 DevKit V1) ---
 #define DHTPIN  4      // GPIO4: pin digital de datos del DHT11
-#define DHTTYPE DHT11  // Tipo de sensor DHT utilizado
+#define DHTTYPE DHT11  // Modelo del sensor DHT
 
-// Se eligen pines de ADC1 porque ADC2 queda inhabilitado mientras el Wi-Fi está activo
-const int pinHumedadSuelo = 34; // ADC1_CH6 (solo entrada): sensor de humedad del suelo
-const int pinLuz          = 35; // ADC1_CH7 (solo entrada): sensor de luz / LDR
+// Se utilizan pines de ADC1 porque ADC2 entra en conflicto con el radio Wi-Fi
+const int pinHumedadSuelo = 34; // ADC1_CH6 (solo entrada): humedad del suelo
+const int pinLuz          = 35; // ADC1_CH7 (solo entrada): fotoresistencia / LDR
 
-// Salidas digitales hacia etapa de potencia (transistores NPN 2N2222) y alarma sonora
-const int pinBomba        = 25; // Control de activación de la bomba de agua
-const int pinPiezo        = 26; // Buzzer piezoeléctrico (alerta térmica y de E-STOP)
-const int pinNebulizador  = 27; // Control de activación del nebulizador
+// Salidas digitales hacia etapa de potencia (transistores NPN 2N2222) y buzzer
+const int pinBomba        = 25; // Activa el transistor 2N2222 de la bomba de agua
+const int pinPiezo        = 26; // Buzzer piezoeléctrico (alerta térmica y E-STOP)
+const int pinNebulizador  = 27; // Activa el transistor 2N2222 del nebulizador
 
 // --- 2. CONSTANTES DE CALIBRACIÓN (3 PUNTOS: 0%, 50%, 100%) ---
-// Valores crudos de lectura analógica (12 bits: 0 a 4095) para mapeo lineal por tramos
+// Valores crudos del ADC de 12 bits (rango 0 a 4095) para mapeo lineal en 2 tramos
 #if MODO_SIMULADOR
-  // Valores calibrados para los sliders del entorno virtual Velxio
+  // Curva calibrada para los sliders virtuales de Velxio
   const int SUELO_SECO     = 0;
   const int SUELO_MEDIO    = 1725;
   const int SUELO_MOJADO   = 3933;
 
-  // El sensor de luz simulado es inverso (mayor RAW = menor iluminación)
+  // Sensor de luz simulado con respuesta inversa (mayor RAW = menor luz)
   const int LUZ_OSCURO     = 4095;
   const int LUZ_MEDIO      = 2037;
   const int LUZ_BRILLANTE  = 178;
 #else
-  // Valores de referencia para sensores físicos reales en laboratorio
+  // Curva base para sensores físicos reales en laboratorio
   const int SUELO_SECO     = 3200;
   const int SUELO_MEDIO    = 2200;
   const int SUELO_MOJADO   = 1200;
@@ -82,7 +90,7 @@ const int pinNebulizador  = 27; // Control de activación del nebulizador
 #endif
 
 // --- 3. UMBRALES DE CONTROL AUTÓNOMO CON HISTÉRESIS ---
-// La banda muerta evita encendidos/apagados constantes por ruido en los sensores
+// La banda muerta evita encendidos/apagados constantes cuando la lectura oscila
 const int   BOMBA_ON_HUMEDAD   = 30;   // Enciende bomba si humedad de suelo < 30%
 const int   BOMBA_OFF_HUMEDAD  = 45;   // Apaga bomba al alcanzar >= 45%
 const float NEB_ON_TEMP        = 35.0; // Enciende nebulizador si temperatura > 35.0 °C
@@ -90,35 +98,73 @@ const float NEB_OFF_TEMP       = 32.0; // Apaga nebulizador al bajar a <= 32.0 �
 
 // --- 4. ESTADO GLOBAL, CONTROL REMOTO Y BUFFER OFFLINE ---
 DHT dht(DHTPIN, DHTTYPE);       // Instancia del sensor DHT11
-bool estadoBomba       = false; // Estado lógico actual de la bomba
-bool estadoNebulizador = false; // Estado lógico actual del nebulizador
+
+bool estadoBomba       = false; // Estado lógico actual de la bomba (true = ON)
+bool estadoNebulizador = false; // Estado lógico actual del nebulizador (true = ON)
 
 // Banderas de prioridad remota:
-// - Si modoManual* es true, el ciclo automático no sobrescribe la orden enviada desde la web/app.
-// - Si paroEmergencia es true, ambos actuadores se mantienen forzados en OFF.
+// - modoManual*: impide que la lógica automática sobrescriba una orden manual web/app.
+// - paroEmergencia: fuerza ambos actuadores a OFF con máxima prioridad.
 bool modoManualBomba       = false;
 bool modoManualNebulizador = false;
 bool paroEmergencia        = false;
 
-// Buffer circular FIFO en RAM para almacenamiento temporal offline (Paso 5)
-const int MAX_BUFFER_OFFLINE = 15;       // Capacidad máxima de lecturas retenidas sin red
-String bufferOffline[MAX_BUFFER_OFFLINE]; // Arreglo que guarda los JSON pendientes
-int bufInicio   = 0;                     // Índice del elemento más antiguo por enviar
-int bufCantidad = 0;                     // Cantidad actual de lecturas almacenadas
+// Caché de las últimas lecturas válidas (usada en OLED y para emitir eco inmediato)
+float ultimaTempC     = 0.0;
+float ultimaHumAmb    = 0.0;
+int   ultimaHumSuelo  = 0;
+int   ultimaLuz       = 0;
+bool  ultimoDhtValido = false;
 
-// Temporizadores no bloqueantes (evitan pausar el sistema con delay() dentro del loop)
-unsigned long ultimoCicloLectura  = 0;
-unsigned long ultimoEnvioHTTP     = 0;
-unsigned long ultimoReintentoWiFi = 0;
+// Caché del último estado enviado exitosamente a Django (para disparo inmediato por cambio)
+float enviadaTempC       = -999.0;
+float enviadaHumAmb      = -999.0;
+int   enviadaHumSuelo    = -1;
+int   enviadaLuz         = -1;
+bool  enviadaBomba       = false;
+bool  enviadaNebulizador = false;
+bool  tieneEnvioPrevio   = false;
 
-const unsigned long INTERVALO_LECTURA_MS = 2000;  // Sensores, control y OLED cada 2 s
-const unsigned long INTERVALO_ENVIO_MS   = 5000;  // Envío HTTP POST y chequeo de comandos cada 5 s
-const unsigned long INTERVALO_WIFI_MS    = 15000; // Reintento de reconexión Wi-Fi cada 15 s
+// Buffer circular FIFO en RAM para almacenar telemetría cuando no hay conexión
+const int MAX_BUFFER_OFFLINE = 15;        // Capacidad máxima de lecturas retenidas
+String bufferOffline[MAX_BUFFER_OFFLINE]; // Arreglo de payloads JSON pendientes
+int bufInicio   = 0;                      // Índice del registro más antiguo
+int bufCantidad = 0;                      // Cantidad actual de registros en cola
+
+// Temporizadores no bloqueantes basados en millis()
+unsigned long ultimoChequeoComandos = 0;
+unsigned long ultimoCicloLectura    = 0;
+unsigned long ultimoEnvioHTTP       = 0;
+unsigned long ultimoReintentoWiFi   = 0;
+
+// Intervalos de ejecución optimizados para baja latencia
+const unsigned long INTERVALO_COMANDOS_MS = 2500;  // Consulta comandos remotos cada 2.5 s
+const unsigned long INTERVALO_LECTURA_MS  = 1000;  // Lectura de sensores y OLED cada 1 s
+const unsigned long INTERVALO_ENVIO_MS    = 5000;  // Latido periódico cada 5 s si no hay cambios
+const unsigned long MIN_ENVIO_CAMBIO_MS   = 1200;  // Cooldown mínimo entre envíos por cambio
+const unsigned long INTERVALO_WIFI_MS     = 15000; // Reintento de reconexión Wi-Fi cada 15 s
+
+// Declaración anticipada (permite llamar a enviarPayloadHTTP desde emitirEcoInmediato)
+bool enviarPayloadHTTP(const String& payload, bool revisarComandos);
+
+/**
+ * Registra las lecturas y estados actuales como ya enviados al backend
+ * para evitar disparos duplicados por cambio en el siguiente ciclo.
+ */
+void registrarEstadoEnviado() {
+  enviadaTempC       = ultimaTempC;
+  enviadaHumAmb      = ultimaHumAmb;
+  enviadaHumSuelo    = ultimaHumSuelo;
+  enviadaLuz         = ultimaLuz;
+  enviadaBomba       = estadoBomba;
+  enviadaNebulizador = estadoNebulizador;
+  tieneEnvioPrevio   = true;
+}
 
 /**
  * Convierte una lectura analógica RAW (0-4095) a porcentaje (0-100%) mediante
- * interpolación lineal por dos tramos: [p0..p50] -> 0..50% y [p50..p100] -> 50..100%.
- * Funciona tanto con sensores directos (p0 < p100) como inversos (p0 > p100).
+ * interpolación lineal por tramos: [p0..p50] -> 0..50% y [p50..p100] -> 50..100%.
+ * Soporta tanto sensores directos (p0 < p100) como inversos (p0 > p100).
  */
 int mapearTresPuntos(int valor, int p0, int p50, int p100) {
   float resultado;
@@ -141,15 +187,13 @@ int mapearTresPuntos(int valor, int p0, int p50, int p100) {
 }
 
 /**
- * Almacena un payload JSON en el buffer circular en RAM cuando no hay Wi-Fi
- * o falla la petición HTTP. Si el buffer alcanza MAX_BUFFER_OFFLINE, sobrescribe
- * el registro más antiguo para mantener siempre las lecturas más recientes.
+ * Inserta un JSON en el buffer circular FIFO en RAM cuando falla el envío HTTP
+ * o no hay Wi-Fi. Si alcanza MAX_BUFFER_OFFLINE, sobrescribe el más antiguo.
  */
 void guardarEnBufferOffline(const String& payload) {
   int idx = (bufInicio + bufCantidad) % MAX_BUFFER_OFFLINE;
   if (bufCantidad == MAX_BUFFER_OFFLINE) {
-    // Avanza el puntero de inicio (descarta el registro más viejo: política FIFO)
-    bufInicio = (bufInicio + 1) % MAX_BUFFER_OFFLINE;
+    bufInicio = (bufInicio + 1) % MAX_BUFFER_OFFLINE; // Descarta el registro más viejo
   } else {
     bufCantidad++;
   }
@@ -160,8 +204,8 @@ void guardarEnBufferOffline(const String& payload) {
 }
 
 /**
- * Intenta conectar a la red Wi-Fi en modo estación (cliente) por un máximo de 10 s.
- * Si no logra conectar, el ESP32 sigue operando de manera autónoma en modo local.
+ * Conecta al Wi-Fi en modo estación (cliente) con un límite de espera de 10 s.
+ * Si no logra conectar, el microcontrolador sigue operando en modo local autónomo.
  */
 void conectarWiFiInicial() {
   WiFi.mode(WIFI_STA);
@@ -183,33 +227,8 @@ void conectarWiFiInicial() {
 }
 
 /**
- * Envía confirmación (ACK) al backend Django indicando que el comando con ID `cmdId`
- * ya fue ejecutado físicamente en el microcontrolador.
- */
-void confirmarComandoACK(int cmdId) {
-  if (WiFi.status() != WL_CONNECTED || cmdId <= 0) return;
-
-  WiFiClientSecure client;
-  client.setInsecure(); // Omite verificación de certificado CA para simplicidad en prototipo
-  HTTPClient http;
-  http.setTimeout(5000);
-
-  String ackUrl = BACKEND_BASE + "/api/iot/commands/" + String(cmdId) + "/ack/";
-  if (!http.begin(client, ackUrl)) return;
-
-  http.addHeader("Content-Type", "application/json");
-  http.addHeader("X-API-Key", IOT_API_KEY);
-  int code = http.POST("{}"); // Marca el comando como 'executed' en PostgreSQL
-  Serial.print("[CMD] ACK enviado para ID ");
-  Serial.print(cmdId);
-  Serial.print(" -> HTTP ");
-  Serial.println(code);
-  http.end();
-}
-
-/**
- * Aplica el estado lógico de los actuadores a los pines físicos del ESP32.
- * El paro de emergencia tiene máxima prioridad y fuerza ambos pines a LOW.
+ * Refleja el estado lógico de los actuadores en los pines físicos del ESP32.
+ * El paro de emergencia (E-STOP) prevalece sobre cualquier otro estado.
  */
 void aplicarActuadoresFisicos() {
   if (paroEmergencia) {
@@ -221,271 +240,18 @@ void aplicarActuadoresFisicos() {
 }
 
 /**
- * Parser ligero (sin dependencias externas) que extrae y ejecuta cada objeto del
- * arreglo "pending_commands" retornado por Django en la respuesta del POST de telemetría.
- * Soporta: emergency_stop, modo_auto, bomba_agua y nebulizador.
+ * Redibuja la pantalla OLED con las últimas lecturas, estado de actuadores,
+ * conectividad Wi-Fi, indicador de paro de emergencia [STOP] y cola offline (Q:n).
  */
-void procesarComandosPendientes(const String& respuesta) {
-  int posArray = respuesta.indexOf("\"pending_commands\"");
-  if (posArray < 0) return; // No hay bloque de comandos en la respuesta
-
-  int cursor = posArray;
-  while (true) {
-    // 1. Extrae el identificador numérico del comando ("id": 123)
-    int idKey = respuesta.indexOf("\"id\":", cursor);
-    if (idKey < 0) break;
-
-    int idStart = idKey + 5;
-    while (idStart < respuesta.length() && respuesta[idStart] == ' ') idStart++;
-    int cmdId = respuesta.substring(idStart).toInt();
-
-    // 2. Extrae el nombre del comando ("comando": "bomba_agua")
-    int cmdKey = respuesta.indexOf("\"comando\":", idStart);
-    if (cmdKey < 0) break;
-    int q1 = respuesta.indexOf("\"", cmdKey + 10);
-    int q2 = respuesta.indexOf("\"", q1 + 1);
-    if (q1 < 0 || q2 < 0) break;
-    String comando = respuesta.substring(q1 + 1, q2);
-
-    // 3. Extrae el valor booleano ("valor": true/false)
-    int valKey = respuesta.indexOf("\"valor\":", q2);
-    if (valKey < 0) break;
-    String valChunk = respuesta.substring(valKey + 8, valKey + 15);
-    bool valor = (valChunk.indexOf("true") >= 0);
-
-    Serial.print("[CMD] Recibido #");
-    Serial.print(cmdId);
-    Serial.print(": ");
-    Serial.print(comando);
-    Serial.print(" = ");
-    Serial.println(valor ? "ON" : "OFF");
-
-    // 4. Aplica la lógica según el tipo de instrucción recibida
-    if (comando == "emergency_stop") {
-      paroEmergencia = valor;
-      if (paroEmergencia) {
-        modoManualBomba = false;
-        modoManualNebulizador = false;
-        tone(pinPiezo, 600, 600); // Tono grave de 600 ms indicando paro de emergencia
-      }
-    } else if (comando == "modo_auto") {
-      // Libera el control manual y devuelve la gestión a los umbrales de sensores
-      paroEmergencia = false;
-      modoManualBomba = false;
-      modoManualNebulizador = false;
-    } else if (comando == "bomba_agua" && !paroEmergencia) {
-      modoManualBomba = true;
-      estadoBomba = valor;
-    } else if (comando == "nebulizador" && !paroEmergencia) {
-      modoManualNebulizador = true;
-      estadoNebulizador = valor;
-    }
-
-    // 5. Ejecuta en hardware inmediatamente y confirma con ACK al servidor
-    aplicarActuadoresFisicos();
-    confirmarComandoACK(cmdId);
-    cursor = valKey + 8; // Avanza el cursor para buscar si hay otro comando en el arreglo
-  }
-}
-
-/**
- * Envía un JSON de telemetría vía HTTPS POST hacia Django.
- * - revisarComandos = true: inspecciona la respuesta para ejecutar comandos pendientes.
- * - revisarComandos = false: usado al vaciar el buffer offline para no reprocesar comandos.
- * Retorna true si el servidor respondió 2xx (éxito), false en caso contrario.
- */
-bool enviarPayloadHTTP(const String& payload, bool revisarComandos) {
-  if (WiFi.status() != WL_CONNECTED) {
-    return false;
-  }
-
-  WiFiClientSecure client;
-  client.setInsecure();
-
-  HTTPClient http;
-  http.setTimeout(8000); // 8 s para tolerar arranques en frío (cold starts) de Vercel
-
-  if (!http.begin(client, TELEMETRY_URL)) {
-    Serial.println("[HTTP] Error al inicializar URL");
-    return false;
-  }
-
-  http.addHeader("Content-Type", "application/json");
-  http.addHeader("X-API-Key", IOT_API_KEY);
-
-  int codigoHTTP = http.POST(payload);
-  bool exito = (codigoHTTP >= 200 && codigoHTTP < 300);
-
-  if (codigoHTTP > 0) {
-    Serial.print("[HTTP] POST enviado - Código: ");
-    Serial.println(codigoHTTP);
-    if (exito && revisarComandos) {
-      String body = http.getString();
-      procesarComandosPendientes(body);
-    }
-  } else {
-    Serial.print("[HTTP] Error de envío: ");
-    Serial.println(http.errorToString(codigoHTTP));
-  }
-
-  http.end(); // Libera sockets y memoria dinámica
-  return exito;
-}
-
-/**
- * Vacía progresivamente las lecturas retenidas en el buffer offline cuando vuelve el Wi-Fi.
- * Envía un máximo de 3 registros por ciclo para no bloquear la lectura de sensores ni el OLED.
- */
-void sincronizarBufferOffline() {
-  if (bufCantidad == 0 || WiFi.status() != WL_CONNECTED) return;
-
-  Serial.print("[OFFLINE] Sincronizando ");
-  Serial.print(bufCantidad);
-  Serial.println(" lectura(s) almacenadas...");
-
-  int enviados = 0;
-  while (bufCantidad > 0 && enviados < 3) {
-    if (enviarPayloadHTTP(bufferOffline[bufInicio], false)) {
-      bufInicio = (bufInicio + 1) % MAX_BUFFER_OFFLINE;
-      bufCantidad--;
-      enviados++;
-    } else {
-      break; // Si la red vuelve a caer, detiene el vaciado y conserva el resto
-    }
-  }
-}
-
-/**
- * Construye el string JSON con la estructura esperada por TelemetryLogSerializer en Django.
- * Incluye el identificador de nodo ("nodo_central_01"), 4 sensores y 2 actuadores.
- */
-String construirJSON(bool dhtValido, float temp, float humAmb, int humSuelo, int luz) {
-  String json = "{\"nodo\":\"nodo_central_01\",\"sensores\":{\"temperatura\":";
-  json += dhtValido ? String(temp, 1) : "null";
-  json += ",\"humedadAmbiente\":";
-  json += dhtValido ? String((int)humAmb) : "null";
-  json += ",\"humedadSuelo\":";
-  json += String(humSuelo);
-  json += ",\"luzSolar\":";
-  json += String(luz);
-  json += "},\"actuadores\":{\"bombaAgua\":";
-  json += estadoBomba ? "true" : "false";
-  json += ",\"nebulizador\":";
-  json += estadoNebulizador ? "true" : "false";
-  json += "}}";
-  return json;
-}
-
-/**
- * Configuración inicial ejecutada una sola vez al encender el ESP32.
- */
-void setup() {
-  Serial.begin(115200); // Inicia comunicación serial para depuración y monitoreo
-  dht.begin();          // Inicializa el sensor DHT11
-
-  // Configura el ADC interno a 12 bits (0-4095) y atenuación de 11 dB (hasta ~3.3 V)
-  analogReadResolution(12);
-  analogSetAttenuation(ADC_11db);
-
-  // Inicializa salidas de actuadores apagadas por seguridad (fail-safe en arranque)
-  pinMode(pinBomba, OUTPUT);
-  pinMode(pinPiezo, OUTPUT);
-  pinMode(pinNebulizador, OUTPUT);
-  digitalWrite(pinBomba, LOW);
-  digitalWrite(pinPiezo, LOW);
-  digitalWrite(pinNebulizador, LOW);
-
-  // Inicia bus I2C (SDA=21, SCL=22) y pantalla OLED en dirección 0x3C
-  Wire.begin(21, 22);
-  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
-    Serial.println(F("Fallo al iniciar SSD1306"));
-    for (;;); // Detiene ejecución si no hay pantalla OLED conectada
-  }
-
-  // Pantalla de arranque
-  display.clearDisplay();
-  display.setTextSize(1);
-  display.setTextColor(SSD1306_WHITE);
-  display.setCursor(0, 0);
-  display.println("SmartGarden Init");
-  display.println("Conectando WiFi...");
-  display.display();
-
-  conectarWiFiInicial();
-  display.clearDisplay();
-}
-
-/**
- * Bucle principal no bloqueante gobernado por millis().
- */
-void loop() {
-  unsigned long ahora = millis();
-
-  // --- 0. RECONEXIÓN WI-FI AUTOMÁTICA EN SEGUNDO PLANO ---
-  if (WiFi.status() != WL_CONNECTED && (ahora - ultimoReintentoWiFi >= INTERVALO_WIFI_MS)) {
-    ultimoReintentoWiFi = ahora;
-    Serial.println("[WiFi] Reintentando conexión...");
-    WiFi.reconnect();
-  }
-
-  // Ejecuta el ciclo de lectura, control y pantalla cada 2 segundos
-  if (ahora - ultimoCicloLectura < INTERVALO_LECTURA_MS) {
-    return;
-  }
-  ultimoCicloLectura = ahora;
-
-  // --- 1. LECTURA Y CALIBRACIÓN DE SENSORES ---
-  float temperaturaC = dht.readTemperature();
-  float humedadAmbiente = dht.readHumidity();
-  bool dhtValido = !(isnan(temperaturaC) || isnan(humedadAmbiente)); // Detecta fallos del DHT11
-
-  int rawLuz = analogRead(pinLuz);
-  int rawSuelo = analogRead(pinHumedadSuelo);
-
-  int porcentajeLuz = mapearTresPuntos(rawLuz, LUZ_OSCURO, LUZ_MEDIO, LUZ_BRILLANTE);
-  int porcentajeHumedadSuelo = mapearTresPuntos(rawSuelo, SUELO_SECO, SUELO_MEDIO, SUELO_MOJADO);
-
-  if (DEBUG_CALIBRACION) {
-    Serial.print("RAW Suelo: "); Serial.print(rawSuelo);
-    Serial.print(" ("); Serial.print(porcentajeHumedadSuelo); Serial.print("%) | ");
-    Serial.print("RAW Luz: "); Serial.print(rawLuz);
-    Serial.print(" ("); Serial.print(porcentajeLuz); Serial.println("%)");
-  }
-
-  // --- 2. LÓGICA DE ACTUACIÓN (RESPETANDO E-STOP Y MODO MANUAL REMOTO) ---
-  if (!paroEmergencia) {
-    // Bomba en modo automático (solo actúa si no fue tomada manualmente desde la web/app)
-    if (!modoManualBomba) {
-      if (porcentajeHumedadSuelo < BOMBA_ON_HUMEDAD) {
-        estadoBomba = true;
-      } else if (porcentajeHumedadSuelo >= BOMBA_OFF_HUMEDAD) {
-        estadoBomba = false;
-      }
-    }
-
-    // Nebulizador en modo automático con fallo seguro si falla el sensor DHT11
-    if (!modoManualNebulizador) {
-      if (!dhtValido) {
-        estadoNebulizador = false;
-      } else if (temperaturaC > NEB_ON_TEMP) {
-        estadoNebulizador = true;
-        tone(pinPiezo, 1000, 400); // Alerta sonora de 1 kHz por alta temperatura
-      } else if (temperaturaC <= NEB_OFF_TEMP) {
-        estadoNebulizador = false;
-      }
-    }
-  }
-  aplicarActuadoresFisicos();
-
-  // --- 3. ACTUALIZACIÓN DE PANTALLA OLED ---
+void actualizarOLED() {
   display.clearDisplay();
   display.setTextSize(1);
 
-  // Fila 1: Temperatura y etiqueta [STOP] si el paro de emergencia está activo
+  // Fila 1: Temperatura ambiente y etiqueta de E-STOP
   display.setCursor(0, 0);
   display.print("Temp: ");
-  if (dhtValido) {
-    display.print(temperaturaC, 1);
+  if (ultimoDhtValido) {
+    display.print(ultimaTempC, 1);
     display.print(" C");
   } else {
     display.print("Error DHT");
@@ -495,20 +261,20 @@ void loop() {
   // Fila 2: Luz solar
   display.setCursor(0, 12);
   display.print("Luz:  ");
-  display.print(porcentajeLuz);
+  display.print(ultimaLuz);
   display.print(" %");
 
   // Fila 3: Humedad del suelo
   display.setCursor(0, 24);
   display.print("H.Suelo: ");
-  display.print(porcentajeHumedadSuelo);
+  display.print(ultimaHumSuelo);
   display.print(" %");
 
-  // Fila 4: Humedad ambiente + indicador Q:n si hay lecturas retenidas en cola offline
+  // Fila 4: Humedad relativa ambiente y contador de buffer offline
   display.setCursor(0, 36);
   display.print("H.Amb:  ");
-  if (dhtValido) {
-    display.print((int)humedadAmbiente);
+  if (ultimoDhtValido) {
+    display.print((int)ultimaHumAmb);
     display.print(" %");
   } else {
     display.print("--");
@@ -528,23 +294,419 @@ void loop() {
   display.print(WiFi.status() == WL_CONNECTED ? "OK" : "--");
 
   display.display();
+}
 
-  // --- 4. ENVÍO DE TELEMETRÍA + SINCRONIZACIÓN OFFLINE ---
-  if (!DEBUG_CALIBRACION) {
-    String payload = construirJSON(dhtValido, temperaturaC, humedadAmbiente, porcentajeHumedadSuelo, porcentajeLuz);
+/**
+ * Serializa las últimas lecturas válidas y el estado actual de los actuadores
+ * en el formato JSON esperado por TelemetryLogSerializer en Django.
+ */
+String construirJSON() {
+  String json = "{\"nodo\":\"" + NODO_ID + "\",\"sensores\":{\"temperatura\":";
+  json += ultimoDhtValido ? String(ultimaTempC, 1) : "null";
+  json += ",\"humedadAmbiente\":";
+  json += ultimoDhtValido ? String((int)ultimaHumAmb) : "null";
+  json += ",\"humedadSuelo\":";
+  json += String(ultimaHumSuelo);
+  json += ",\"luzSolar\":";
+  json += String(ultimaLuz);
+  json += "},\"actuadores\":{\"bombaAgua\":";
+  json += estadoBomba ? "true" : "false";
+  json += ",\"nebulizador\":";
+  json += estadoNebulizador ? "true" : "false";
+  json += "}}";
+  return json;
+}
+
+/**
+ * Envía confirmación (ACK) a Django para marcar el comando `cmdId` como 'executed'.
+ * Usa HTTP/1.0, Connection: close y client.stop() para un cierre limpio del socket TLS.
+ */
+void confirmarComandoACK(int cmdId) {
+  if (WiFi.status() != WL_CONNECTED || cmdId <= 0) return;
+
+  WiFiClientSecure client;
+  client.setInsecure(); // Omite validación CA raíz en entorno de prototipo
+
+  HTTPClient http;
+  http.useHTTP10(true); // Desactiva chunked transfer y keep-alive (estabilidad TLS)
+  http.setReuse(false);
+  http.setTimeout(5000);
+
+  String ackUrl = BACKEND_BASE + "/api/iot/commands/" + String(cmdId) + "/ack/";
+  if (!http.begin(client, ackUrl)) {
+    client.stop();
+    return;
+  }
+
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("X-API-Key", IOT_API_KEY);
+  http.addHeader("Connection", "close");
+
+  int code = http.POST("{}");
+  http.end();
+  client.stop(); // Libera completamente el socket TLS
+
+  Serial.print("[CMD] ACK ID ");
+  Serial.print(cmdId);
+  Serial.print(" -> HTTP ");
+  Serial.println(code);
+}
+
+/**
+ * Parser ligero sin librerías externas que recorre la lista de comandos devuelta
+ * por Django (tanto desde GET /api/iot/commands/ como desde POST /api/iot/telemetry/).
+ * Aplica cada orden en hardware, envía su ACK y retorna true si ejecutó al menos una.
+ */
+bool procesarComandos(const String& respuesta, bool exigirClavePending) {
+  int cursor = 0;
+  if (exigirClavePending) {
+    cursor = respuesta.indexOf("\"pending_commands\"");
+    if (cursor < 0) return false;
+  } else {
+    int pos = respuesta.indexOf("\"pending_commands\"");
+    if (pos >= 0) cursor = pos;
+  }
+
+  // Salida rápida si la respuesta no contiene ningún comando pendiente
+  if (respuesta.indexOf("\"comando\"", cursor) < 0) return false;
+
+  bool ejecutado = false;
+  while (true) {
+    // 1. Extrae "id": <entero>
+    int idKey = respuesta.indexOf("\"id\":", cursor);
+    if (idKey < 0) break;
+
+    int idStart = idKey + 5;
+    while (idStart < respuesta.length() && respuesta[idStart] == ' ') idStart++;
+    int cmdId = respuesta.substring(idStart).toInt();
+
+    // 2. Extrae "comando": "<nombre>"
+    int cmdKey = respuesta.indexOf("\"comando\":", idStart);
+    if (cmdKey < 0) break;
+    int q1 = respuesta.indexOf("\"", cmdKey + 10);
+    int q2 = respuesta.indexOf("\"", q1 + 1);
+    if (q1 < 0 || q2 < 0) break;
+    String comando = respuesta.substring(q1 + 1, q2);
+
+    // 3. Extrae "valor": true/false
+    int valKey = respuesta.indexOf("\"valor\":", q2);
+    if (valKey < 0) break;
+    String valChunk = respuesta.substring(valKey + 8, valKey + 15);
+    bool valor = (valChunk.indexOf("true") >= 0);
+
+    Serial.print("[CMD] Recibido #");
+    Serial.print(cmdId);
+    Serial.print(": ");
+    Serial.print(comando);
+    Serial.print(" = ");
+    Serial.println(valor ? "ON" : "OFF");
+
+    // 4. Actualiza las banderas y estados según la instrucción recibida
+    if (comando == "emergency_stop") {
+      paroEmergencia = valor;
+      if (paroEmergencia) {
+        modoManualBomba = false;
+        modoManualNebulizador = false;
+        tone(pinPiezo, 600, 600); // Alerta sonora grave de paro de emergencia
+      }
+    } else if (comando == "modo_auto") {
+      paroEmergencia = false;
+      modoManualBomba = false;
+      modoManualNebulizador = false;
+    } else if (comando == "bomba_agua" && !paroEmergencia) {
+      modoManualBomba = true;
+      estadoBomba = valor;
+    } else if (comando == "nebulizador" && !paroEmergencia) {
+      modoManualNebulizador = true;
+      estadoNebulizador = valor;
+    }
+
+    // 5. Acciona el hardware y confirma ejecución al backend
+    aplicarActuadoresFisicos();
+    confirmarComandoACK(cmdId);
+    ejecutado = true;
+    cursor = valKey + 8;
+  }
+
+  return ejecutado;
+}
+
+/**
+ * Tras ejecutar un comando remoto, refresca el OLED y dispara un POST inmediato
+ * de telemetría para que Supabase Realtime confirme el nuevo estado en web y app
+ * sin esperar al ciclo periódico de 5 s.
+ */
+void emitirEcoInmediato() {
+  actualizarOLED();
+  if (ultimoDhtValido) {
+    String ecoPayload = construirJSON();
+    if (enviarPayloadHTTP(ecoPayload, false)) {
+      ultimoEnvioHTTP = millis(); // Reinicia temporizador para evitar duplicados
+      registrarEstadoEnviado();
+    }
+  }
+}
+
+/**
+ * Envía telemetría JSON por HTTPS POST a Django usando HTTP/1.0 y cierre explícito.
+ * Cierra siempre la conexión (`http.end()` + `client.stop()`) ANTES de procesar
+ * comandos o enviar ACK, eliminando colisiones de sockets TLS.
+ */
+bool enviarPayloadHTTP(const String& payload, bool revisarComandos) {
+  if (WiFi.status() != WL_CONNECTED) return false;
+
+  WiFiClientSecure client;
+  client.setInsecure();
+
+  HTTPClient http;
+  http.useHTTP10(true); // Desactiva chunked transfer y keep-alive
+  http.setReuse(false);
+  http.setTimeout(8000); // Tolera arranques en frío (cold starts) de Vercel
+
+  if (!http.begin(client, TELEMETRY_URL)) {
+    Serial.println("[HTTP] Error al inicializar URL");
+    client.stop();
+    return false;
+  }
+
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("X-API-Key", IOT_API_KEY);
+  http.addHeader("Connection", "close");
+
+  int codigoHTTP = http.POST(payload);
+  bool exito = (codigoHTTP >= 200 && codigoHTTP < 300);
+  String body = "";
+
+  if (codigoHTTP > 0) {
+    Serial.print("[HTTP] POST telemetría -> Código: ");
+    Serial.println(codigoHTTP);
+    if (exito && revisarComandos) {
+      body = http.getString();
+    }
+  } else {
+    Serial.print("[HTTP] Error de envío: ");
+    Serial.println(http.errorToString(codigoHTTP));
+  }
+
+  // Cierre obligatorio antes de abrir nuevas peticiones (ACK o eco)
+  http.end();
+  client.stop();
+
+  if (exito && revisarComandos && body.length() > 0) {
+    if (procesarComandos(body, true)) {
+      emitirEcoInmediato();
+    }
+  }
+
+  return exito;
+}
+
+/**
+ * Consulta comandos pendientes cada 2.5 s vía GET /api/iot/commands/.
+ * Usa HTTP/1.0 + Connection: close y libera el socket antes de ejecutar ACK y eco.
+ */
+void consultarComandosRapido() {
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  WiFiClientSecure client;
+  client.setInsecure();
+
+  HTTPClient http;
+  http.useHTTP10(true);
+  http.setReuse(false);
+  http.setTimeout(4000);
+
+  if (!http.begin(client, COMMANDS_URL)) {
+    client.stop();
+    return;
+  }
+
+  http.addHeader("X-API-Key", IOT_API_KEY);
+  http.addHeader("Connection", "close");
+
+  int code = http.GET();
+  String body = "";
+
+  if (code >= 200 && code < 300) {
+    body = http.getString();
+  } else {
+    Serial.print("[CMD] Error GET comandos -> ");
+    Serial.println(code > 0 ? String(code) : http.errorToString(code));
+  }
+
+  // Cierre obligatorio antes de procesar comandos, ACK y eco
+  http.end();
+  client.stop();
+
+  if (body.length() > 0 && procesarComandos(body, false)) {
+    emitirEcoInmediato();
+  }
+}
+
+/**
+ * Vacía progresivamente hasta 3 lecturas retenidas en el buffer offline por ciclo
+ * apenas se recupera la conectividad, evitando bloquear el loop principal.
+ */
+void sincronizarBufferOffline() {
+  if (bufCantidad == 0 || WiFi.status() != WL_CONNECTED) return;
+
+  Serial.print("[OFFLINE] Sincronizando ");
+  Serial.print(bufCantidad);
+  Serial.println(" lectura(s) almacenadas...");
+
+  int enviados = 0;
+  while (bufCantidad > 0 && enviados < 3) {
+    if (enviarPayloadHTTP(bufferOffline[bufInicio], false)) {
+      bufInicio = (bufInicio + 1) % MAX_BUFFER_OFFLINE;
+      bufCantidad--;
+      enviados++;
+    } else {
+      break; // Si la red vuelve a fallar, conserva el resto en buffer
+    }
+  }
+}
+
+/**
+ * Inicialización ejecutada una sola vez al arrancar el ESP32:
+ * configura Serial, DHT11, ADC, pines en estado seguro (LOW), OLED y Wi-Fi.
+ */
+void setup() {
+  Serial.begin(115200);
+  dht.begin();
+
+  // Configura el ADC a 12 bits (0-4095) y atenuación de 11 dB (hasta ~3.3 V)
+  analogReadResolution(12);
+  analogSetAttenuation(ADC_11db);
+
+  // Fuerza actuadores apagados en el arranque (fail-safe)
+  pinMode(pinBomba, OUTPUT);
+  pinMode(pinPiezo, OUTPUT);
+  pinMode(pinNebulizador, OUTPUT);
+  digitalWrite(pinBomba, LOW);
+  digitalWrite(pinPiezo, LOW);
+  digitalWrite(pinNebulizador, LOW);
+
+  // Inicializa bus I2C (SDA=21, SCL=22) y pantalla OLED en dirección 0x3C
+  Wire.begin(21, 22);
+  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+    Serial.println(F("Fallo al iniciar SSD1306"));
+    for (;;); // Detiene ejecución si no se detecta el display
+  }
+
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(0, 0);
+  display.println("SmartGarden Init");
+  display.println("Conectando WiFi...");
+  display.display();
+
+  conectarWiFiInicial();
+  display.clearDisplay();
+}
+
+/**
+ * Bucle principal no bloqueante gobernado por millis():
+ *   0) Reconexión Wi-Fi cada 15 s si se perdió la red.
+ *   1) Chequeo rápido de comandos cada 2.5 s (evitado justo tras un POST exitoso).
+ *   2) Lectura de sensores, control autónomo y refresco OLED cada 1 s.
+ *   3) Envío inmediato ante cambios relevantes (>= 1.2 s) o latido cada 5 s.
+ */
+void loop() {
+  unsigned long ahora = millis();
+
+  // --- 0. RECONEXIÓN WI-FI EN SEGUNDO PLANO ---
+  if (WiFi.status() != WL_CONNECTED && (ahora - ultimoReintentoWiFi >= INTERVALO_WIFI_MS)) {
+    ultimoReintentoWiFi = ahora;
+    Serial.println("[WiFi] Reintentando conexión...");
+    WiFi.reconnect();
+  }
+
+  // --- 1. CHEQUEO RÁPIDO DE COMANDOS REMOTOS (CADA 2.5 s) ---
+  if (!DEBUG_CALIBRACION && (ahora - ultimoChequeoComandos >= INTERVALO_COMANDOS_MS)) {
+    ultimoChequeoComandos = ahora;
+    consultarComandosRapido();
+  }
+
+  // --- 2. LECTURA DE SENSORES, CONTROL AUTÓNOMO Y OLED (CADA 1 s) ---
+  if (ahora - ultimoCicloLectura < INTERVALO_LECTURA_MS) {
+    return;
+  }
+  ultimoCicloLectura = ahora;
+
+  float temperaturaC = dht.readTemperature();
+  float humedadAmbiente = dht.readHumidity();
+  ultimoDhtValido = !(isnan(temperaturaC) || isnan(humedadAmbiente));
+  if (ultimoDhtValido) {
+    ultimaTempC = temperaturaC;
+    ultimaHumAmb = humedadAmbiente;
+  }
+
+  int rawLuz = analogRead(pinLuz);
+  int rawSuelo = analogRead(pinHumedadSuelo);
+
+  ultimaLuz = mapearTresPuntos(rawLuz, LUZ_OSCURO, LUZ_MEDIO, LUZ_BRILLANTE);
+  ultimaHumSuelo = mapearTresPuntos(rawSuelo, SUELO_SECO, SUELO_MEDIO, SUELO_MOJADO);
+
+  if (DEBUG_CALIBRACION) {
+    Serial.print("RAW Suelo: "); Serial.print(rawSuelo);
+    Serial.print(" ("); Serial.print(ultimaHumSuelo); Serial.print("%) | ");
+    Serial.print("RAW Luz: "); Serial.print(rawLuz);
+    Serial.print(" ("); Serial.print(ultimaLuz); Serial.println("%)");
+  }
+
+  // Control autónomo con histéresis (solo actúa si no hay E-STOP ni control manual remoto)
+  if (!paroEmergencia) {
+    if (!modoManualBomba) {
+      if (ultimaHumSuelo < BOMBA_ON_HUMEDAD) {
+        estadoBomba = true;
+      } else if (ultimaHumSuelo >= BOMBA_OFF_HUMEDAD) {
+        estadoBomba = false;
+      }
+    }
+
+    if (!modoManualNebulizador) {
+      if (!ultimoDhtValido) {
+        estadoNebulizador = false; // Fail-safe si el DHT11 falla
+      } else if (ultimaTempC > NEB_ON_TEMP) {
+        estadoNebulizador = true;
+        tone(pinPiezo, 1000, 400); // Alerta sonora por alta temperatura
+      } else if (ultimaTempC <= NEB_OFF_TEMP) {
+        estadoNebulizador = false;
+      }
+    }
+  }
+  aplicarActuadoresFisicos();
+  actualizarOLED();
+
+  // --- 3. TELEMETRÍA POR CAMBIO INMEDIATO O LATIDO PERIÓDICO ---
+  bool cambioRelevante = !tieneEnvioPrevio ||
+                         (fabs(ultimaTempC - enviadaTempC) >= 0.5) ||
+                         (fabs(ultimaHumAmb - enviadaHumAmb) >= 2.0) ||
+                         (abs(ultimaHumSuelo - enviadaHumSuelo) >= 2) ||
+                         (abs(ultimaLuz - enviadaLuz) >= 2) ||
+                         (estadoBomba != enviadaBomba) ||
+                         (estadoNebulizador != enviadaNebulizador);
+
+  bool tocaEnviarPorCambio = cambioRelevante && (ahora - ultimoEnvioHTTP >= MIN_ENVIO_CAMBIO_MS);
+  bool tocaEnviarPeriodico = (ahora - ultimoEnvioHTTP >= INTERVALO_ENVIO_MS);
+
+  if (!DEBUG_CALIBRACION && ultimoDhtValido && (tocaEnviarPorCambio || tocaEnviarPeriodico)) {
+    ultimoEnvioHTTP = ahora;
+
+    String payload = construirJSON();
     Serial.println(payload);
 
-    // Envía cada 5 s solo si el DHT leyó bien (evita HTTP 400 por temperatura null)
-    if (dhtValido && (ahora - ultimoEnvioHTTP >= INTERVALO_ENVIO_MS)) {
-      ultimoEnvioHTTP = ahora;
+    // Primero intenta vaciar lecturas antiguas retenidas en RAM
+    sincronizarBufferOffline();
 
-      // 1) Intenta vaciar lecturas antiguas retenidas en el buffer local
-      sincronizarBufferOffline();
-
-      // 2) Envía la lectura actual (y revisa comandos pendientes); si falla, la guarda en buffer
-      if (!enviarPayloadHTTP(payload, true)) {
-        guardarEnBufferOffline(payload);
-      }
+    // Envía la lectura actual; si falla o no hay Wi-Fi, la respalda en el buffer local
+    if (enviarPayloadHTTP(payload, true)) {
+      registrarEstadoEnviado();
+      // Como el POST ya devuelve pending_commands, reinicia el reloj del GET redundante
+      ultimoChequeoComandos = millis();
+    } else {
+      guardarEnBufferOffline(payload);
     }
   }
 }
