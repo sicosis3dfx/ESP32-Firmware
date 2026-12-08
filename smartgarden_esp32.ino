@@ -1,18 +1,12 @@
 /*
  * ============================================================================
- * SMARTGARDEN IoT — FIRMWARE NODO ESP32 (v3: Baja Latencia + Resiliencia)
+ * SMARTGARDEN IoT — FIRMWARE NODO ESP32 (v4: Dual-Core FreeRTOS + Baja Latencia)
  * ============================================================================
- * Mejoras clave:
- *   1. Muestreo desacoplado: ADC filtrado cada 500 ms (media recortada de
- *      5 muestras) y DHT11 cada 1.5 s respetando su límite físico.
- *   2. Prioridad de envío por cambio: evalúa variaciones antes del polling
- *      GET y reutiliza la respuesta del POST para recibir comandos.
- *   3. Buffer circular FIFO estático (30 lecturas en struct sin String) para
- *      eliminar fragmentación de heap durante cortes prolongados.
- *   4. Backoff exponencial ante fallos de red/DNS (4 s -> 25 s) para que el
- *      control autónomo y el OLED nunca se congelen sin internet.
- *   5. Refresco OLED por cambios (dirty flag) y TLS estable sobre HTTP/1.0
- *      con Connection: close y cierre explícito de socket (client.stop()).
+ * Arquitectura desacoplada en 2 núcleos:
+ *   - Núcleo 1 (loop): Sensores (ADC 300 ms, DHT11 sin bloqueo de caché),
+ *     control autónomo con histéresis, actuadores y refresco OLED inmediato.
+ *   - Núcleo 0 (tareaRedCore0): Wi-Fi, HTTPS/TLS (HTTP/1.0 + Connection: close),
+ *     envío por cambio, polling de comandos, ACK, eco inmediato y buffer offline.
  * ============================================================================
  */
 
@@ -36,7 +30,7 @@ const String NODO_ID       = "nodo_central_01";
 const String BACKEND_BASE  = "https://smart-garden-api-django.vercel.app";
 const String TELEMETRY_URL = BACKEND_BASE + "/api/iot/telemetry/";
 const String COMMANDS_URL  = BACKEND_BASE + "/api/iot/commands/?nodo=" + NODO_ID;
-const char*  IOT_API_KEY   = "TU_IOT_API_KEY";
+const char*  IOT_API_KEY   = "IOT_API_KEY";
 
 // --- CONFIGURACIÓN OLED SSD1306 (I2C: SDA=GPIO21, SCL=GPIO22) ---
 #define SCREEN_WIDTH  128
@@ -48,11 +42,11 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
 #define DHTPIN  4
 #define DHTTYPE DHT11
 
-const int pinHumedadSuelo = 34; // ADC1_CH6 (sin conflicto con Wi-Fi)
-const int pinLuz          = 35; // ADC1_CH7 (sin conflicto con Wi-Fi)
-const int pinBomba        = 25; // Base transistor 2N2222 (bomba)
+const int pinHumedadSuelo = 34; // ADC1_CH6
+const int pinLuz          = 35; // ADC1_CH7
+const int pinBomba        = 25; // Transistor 2N2222 (bomba)
 const int pinPiezo        = 26; // Buzzer piezoeléctrico
-const int pinNebulizador  = 27; // Base transistor 2N2222 (nebulizador)
+const int pinNebulizador  = 27; // Transistor 2N2222 (nebulizador)
 
 // --- 2. CALIBRACIÓN EN 3 PUNTOS (0%, 50%, 100%) ---
 #if MODO_SIMULADOR
@@ -79,7 +73,7 @@ const int   BOMBA_OFF_HUMEDAD = 45;
 const float NEB_ON_TEMP       = 35.0f;
 const float NEB_OFF_TEMP      = 32.0f;
 
-// --- 4. ESTRUCTURA DE LECTURA Y BUFFER OFFLINE ESTÁTICO ---
+// --- 4. ESTRUCTURAS COMPARTIDAS ENTRE NÚCLEOS ---
 struct LecturaSensor {
   float tempC;
   float humAmb;
@@ -90,24 +84,41 @@ struct LecturaSensor {
   bool  dhtValido;
 };
 
-const int MAX_BUFFER_OFFLINE = 30; // ~600 bytes en RAM estática (0 fragmentación)
-LecturaSensor bufferOffline[MAX_BUFFER_OFFLINE];
-int bufInicio   = 0;
-int bufCantidad = 0;
+enum TipoComando : uint8_t {
+  CMD_NONE = 0,
+  CMD_STOP,
+  CMD_MODO_AUTO,
+  CMD_BOMBA,
+  CMD_NEB
+};
 
-// --- 5. ESTADO GLOBAL Y CONTROL DE RED ---
+struct ComandoRemoto {
+  TipoComando tipo;
+  bool        valor;
+};
+
+// Spinlock para intercambio seguro entre Núcleo 1 (hardware) y Núcleo 0 (red)
+portMUX_TYPE stateMux = portMUX_INITIALIZER_UNLOCKED;
+
+LecturaSensor sharedLectura = {0.0f, 0.0f, 0, 0, false, false, false};
+bool          sharedWifiOk  = false;
+int           sharedBufCant = 0;
+
+// Cola circular pequeña para pasar órdenes remotas de Núcleo 0 -> Núcleo 1
+const int     MAX_COLA_CMD = 8;
+ComandoRemoto colaCmd[MAX_COLA_CMD];
+int           cmdInicio = 0;
+int           cmdCant   = 0;
+
+// --- 5. ESTADO EXCLUSIVO DEL NÚCLEO 1 (HARDWARE + OLED) ---
 DHT dht(DHTPIN, DHTTYPE);
 
-LecturaSensor lecturaActual  = {0.0f, 0.0f, 0, 0, false, false, false};
-LecturaSensor ultimoEnviado  = {-999.0f, -999.0f, -1, -1, false, false, false};
-bool          tieneEnvioPrev = false;
+LecturaSensor lecturaLocal          = {0.0f, 0.0f, 0, 0, false, false, false};
+bool          modoManualBomba       = false;
+bool          modoManualNebulizador = false;
+bool          paroEmergencia        = false;
 
-bool modoManualBomba       = false;
-bool modoManualNebulizador = false;
-bool paroEmergencia        = false;
-bool wifiEstabaConectado   = false;
-
-// Estado previo del OLED para evitar redibujos I2C redundantes
+// Caché de pantalla OLED (dirty flag)
 int  oledTempDecimas = -9999;
 int  oledHumAmb      = -1;
 int  oledHumSuelo    = -1;
@@ -120,62 +131,96 @@ bool oledStop        = false;
 bool oledDhtValido   = false;
 bool oledInicial     = true;
 
-// Temporizadores no bloqueantes
-unsigned long ultimoCicloADC        = 0;
-unsigned long ultimoCicloDHT        = 0;
+unsigned long ultimoCicloADC = 0;
+unsigned long ultimoCicloDHT = 0;
+
+const unsigned long INTERVALO_ADC_MS = 300; // Suelo y luz cada 0.3 s (OLED instantáneo)
+#if MODO_SIMULADOR
+  const unsigned long INTERVALO_DHT_MS = 1000; // Lectura forzada cada 1 s en Velxio
+#else
+  const unsigned long INTERVALO_DHT_MS = 2050; // Respeta límite físico de 2 s del DHT11
+#endif
+
+// --- 6. ESTADO EXCLUSIVO DEL NÚCLEO 0 (RED + BUFFER OFFLINE) ---
+const int     MAX_BUFFER_OFFLINE = 30;
+LecturaSensor bufferOffline[MAX_BUFFER_OFFLINE];
+int           bufInicio   = 0;
+int           bufCantidad = 0;
+
+LecturaSensor ultimoEnviado  = {-999.0f, -999.0f, -1, -1, false, false, false};
+bool          tieneEnvioPrev = false;
+bool          wifiEstabaConectado = false;
+
 unsigned long ultimoChequeoComandos = 0;
 unsigned long ultimoEnvioHTTP       = 0;
 unsigned long ultimoReintentoWiFi   = 0;
 
-// Backoff exponencial para evitar congelamientos cuando cae internet/DNS
 unsigned long redEnBackoffHasta = 0;
 unsigned long backoffActualMs   = 0;
 const unsigned long BACKOFF_INICIAL_MS = 4000;
 const unsigned long BACKOFF_MAX_MS     = 25000;
 
-// Intervalos optimizados
-const unsigned long INTERVALO_ADC_MS      = 500;   // Suelo y luz cada 0.5 s
-const unsigned long INTERVALO_DHT_MS      = 1500;  // DHT11 cada 1.5 s
-const unsigned long INTERVALO_COMANDOS_MS = 2500;  // Polling comandos cada 2.5 s
-const unsigned long INTERVALO_ENVIO_MS    = 5000;  // Latido periódico cada 5 s
-const unsigned long MIN_ENVIO_CAMBIO_MS   = 1200;  // Cooldown mínimo por cambio
-const unsigned long INTERVALO_WIFI_MS     = 15000; // Reintento Wi-Fi cada 15 s
+const unsigned long INTERVALO_COMANDOS_MS = 3000; // Polling de comandos cada 3 s
+const unsigned long INTERVALO_ENVIO_MS    = 5000; // Latido periódico cada 5 s
+const unsigned long MIN_ENVIO_CAMBIO_MS   = 700;  // Cooldown mínimo entre envíos por cambio
+const unsigned long INTERVALO_WIFI_MS     = 15000;
 
-// Declaración anticipada
 bool enviarPayloadHTTP(const String& payload, bool revisarComandos);
 
-/**
- * Resetea el backoff de red tras una petición exitosa o reconexión Wi-Fi.
- */
-void registrarExitoRed() {
-  backoffActualMs = 0;
-  redEnBackoffHasta = 0;
+// ============================================================================
+// UTILIDADES DE SINCRONIZACIÓN INTER-NÚCLEOS
+// ============================================================================
+
+void publicarLecturaDesdeCore1(const LecturaSensor& r) {
+  portENTER_CRITICAL(&stateMux);
+  sharedLectura = r;
+  portEXIT_CRITICAL(&stateMux);
 }
 
-/**
- * Activa o duplica el tiempo de espera ante fallos HTTP/DNS para proteger
- * el ciclo local de sensores, actuadores y OLED.
- */
-void registrarFalloRed() {
-  if (backoffActualMs == 0) {
-    backoffActualMs = BACKOFF_INICIAL_MS;
+LecturaSensor leerSnapshotEnCore0() {
+  LecturaSensor copia;
+  portENTER_CRITICAL(&stateMux);
+  copia = sharedLectura;
+  portEXIT_CRITICAL(&stateMux);
+  return copia;
+}
+
+void encolarComandoDesdeCore0(TipoComando tipo, bool valor) {
+  portENTER_CRITICAL(&stateMux);
+  int idx = (cmdInicio + cmdCant) % MAX_COLA_CMD;
+  if (cmdCant == MAX_COLA_CMD) {
+    cmdInicio = (cmdInicio + 1) % MAX_COLA_CMD;
   } else {
-    backoffActualMs = min(backoffActualMs * 2UL, BACKOFF_MAX_MS);
+    cmdCant++;
   }
-  redEnBackoffHasta = millis() + backoffActualMs;
-  Serial.print("[NET] Pausa de respaldo HTTP por ");
-  Serial.print(backoffActualMs / 1000);
-  Serial.println(" s");
+  colaCmd[idx] = {tipo, valor};
+  portEXIT_CRITICAL(&stateMux);
 }
 
-bool estaEnBackoff(unsigned long ahora) {
-  return (backoffActualMs > 0) && ((long)(redEnBackoffHasta - ahora) > 0);
+bool extraerComandoEnCore1(ComandoRemoto& out) {
+  bool hay = false;
+  portENTER_CRITICAL(&stateMux);
+  if (cmdCant > 0) {
+    out = colaCmd[cmdInicio];
+    cmdInicio = (cmdInicio + 1) % MAX_COLA_CMD;
+    cmdCant--;
+    hay = true;
+  }
+  portEXIT_CRITICAL(&stateMux);
+  return hay;
 }
 
-/**
- * Lee 5 muestras del ADC, descarta el valor mínimo y máximo y promedia
- * las 3 centrales para eliminar ruido eléctrico sin bloquear el bucle.
- */
+void actualizarEstadoRedCompartido(bool wifiOk, int pendientes) {
+  portENTER_CRITICAL(&stateMux);
+  sharedWifiOk = wifiOk;
+  sharedBufCant = pendientes;
+  portEXIT_CRITICAL(&stateMux);
+}
+
+// ============================================================================
+// FUNCIONES DE HARDWARE Y OLED (SOLO NÚCLEO 1)
+// ============================================================================
+
 int leerADCPromediado(int pin) {
   int suma = 0;
   int minimo = 4096;
@@ -191,10 +236,6 @@ int leerADCPromediado(int pin) {
   return (suma - minimo - maximo) / 3;
 }
 
-/**
- * Mapeo lineal en 2 tramos [p0..p50] -> 0..50% y [p50..p100] -> 50..100%.
- * Soporta sensores directos (p0 < p100) e inversos (p0 > p100).
- */
 int mapearTresPuntos(int valor, int p0, int p50, int p100) {
   float resultado;
   if (p0 < p100) {
@@ -213,15 +254,190 @@ int mapearTresPuntos(int valor, int p0, int p50, int p100) {
   return constrain((int)roundf(resultado), 0, 100);
 }
 
-void registrarEstadoEnviado() {
-  ultimoEnviado = lecturaActual;
-  tieneEnvioPrev = true;
+void aplicarActuadoresFisicos() {
+  if (paroEmergencia) {
+    lecturaLocal.bomba = false;
+    lecturaLocal.nebulizador = false;
+  }
+  digitalWrite(pinBomba, lecturaLocal.bomba ? HIGH : LOW);
+  digitalWrite(pinNebulizador, lecturaLocal.nebulizador ? HIGH : LOW);
 }
 
-/**
- * Serializa cualquier `LecturaSensor` al JSON esperado por Django,
- * pre-reservando memoria para minimizar fragmentación de heap.
- */
+void evaluarControlAutonomo() {
+  if (!paroEmergencia) {
+    if (!modoManualBomba) {
+      if (lecturaLocal.humSuelo < BOMBA_ON_HUMEDAD) {
+        lecturaLocal.bomba = true;
+      } else if (lecturaLocal.humSuelo >= BOMBA_OFF_HUMEDAD) {
+        lecturaLocal.bomba = false;
+      }
+    }
+
+    if (!modoManualNebulizador) {
+      if (!lecturaLocal.dhtValido) {
+        lecturaLocal.nebulizador = false;
+      } else if (lecturaLocal.tempC > NEB_ON_TEMP) {
+        if (!lecturaLocal.nebulizador) {
+          tone(pinPiezo, 1000, 400);
+        }
+        lecturaLocal.nebulizador = true;
+      } else if (lecturaLocal.tempC <= NEB_OFF_TEMP) {
+        lecturaLocal.nebulizador = false;
+      }
+    }
+  }
+  aplicarActuadoresFisicos();
+}
+
+void procesarColaComandosCore1() {
+  ComandoRemoto cmd;
+  bool huboCambio = false;
+
+  while (extraerComandoEnCore1(cmd)) {
+    huboCambio = true;
+    if (cmd.tipo == CMD_STOP) {
+      paroEmergencia = cmd.valor;
+      if (paroEmergencia) {
+        modoManualBomba = false;
+        modoManualNebulizador = false;
+        tone(pinPiezo, 600, 600);
+      }
+    } else if (cmd.tipo == CMD_MODO_AUTO) {
+      paroEmergencia = false;
+      modoManualBomba = false;
+      modoManualNebulizador = false;
+    } else if (cmd.tipo == CMD_BOMBA) {
+      if (paroEmergencia) {
+        Serial.println("[CMD] Bomba ignorada por E-STOP activo");
+      } else {
+        modoManualBomba = true;
+        lecturaLocal.bomba = cmd.valor;
+      }
+    } else if (cmd.tipo == CMD_NEB) {
+      if (paroEmergencia) {
+        Serial.println("[CMD] Nebulizador ignorado por E-STOP activo");
+      } else {
+        modoManualNebulizador = true;
+        lecturaLocal.nebulizador = cmd.valor;
+      }
+    }
+  }
+
+  if (huboCambio) {
+    evaluarControlAutonomo();
+    publicarLecturaDesdeCore1(lecturaLocal);
+  }
+}
+
+void actualizarOLED(bool forzar = false) {
+  bool wifiOk;
+  int bufCant;
+  portENTER_CRITICAL(&stateMux);
+  wifiOk = sharedWifiOk;
+  bufCant = sharedBufCant;
+  portEXIT_CRITICAL(&stateMux);
+
+  int tempDecimas = lecturaLocal.dhtValido ? (int)roundf(lecturaLocal.tempC * 10.0f) : -9999;
+  int humAmbInt   = lecturaLocal.dhtValido ? (int)roundf(lecturaLocal.humAmb) : -1;
+
+  bool cambioPantalla = forzar || oledInicial ||
+                        (tempDecimas != oledTempDecimas) ||
+                        (humAmbInt != oledHumAmb) ||
+                        (lecturaLocal.humSuelo != oledHumSuelo) ||
+                        (lecturaLocal.luz != oledLuz) ||
+                        (lecturaLocal.bomba != oledBomba) ||
+                        (lecturaLocal.nebulizador != oledNeb) ||
+                        (wifiOk != oledWifi) ||
+                        (paroEmergencia != oledStop) ||
+                        (bufCant != oledBuf) ||
+                        (lecturaLocal.dhtValido != oledDhtValido);
+
+  if (!cambioPantalla) return;
+
+  oledInicial     = false;
+  oledTempDecimas = tempDecimas;
+  oledHumAmb      = humAmbInt;
+  oledHumSuelo    = lecturaLocal.humSuelo;
+  oledLuz         = lecturaLocal.luz;
+  oledBomba       = lecturaLocal.bomba;
+  oledNeb         = lecturaLocal.nebulizador;
+  oledWifi        = wifiOk;
+  oledStop        = paroEmergencia;
+  oledBuf         = bufCant;
+  oledDhtValido   = lecturaLocal.dhtValido;
+
+  display.clearDisplay();
+  display.setTextSize(1);
+
+  display.setCursor(0, 0);
+  display.print("Temp: ");
+  if (lecturaLocal.dhtValido) {
+    display.print(lecturaLocal.tempC, 1);
+    display.print(" C");
+  } else {
+    display.print("Error DHT");
+  }
+  if (paroEmergencia) display.print(" [STOP]");
+
+  display.setCursor(0, 12);
+  display.print("Luz:  ");
+  display.print(lecturaLocal.luz);
+  display.print(" %");
+
+  display.setCursor(0, 24);
+  display.print("H.Suelo: ");
+  display.print(lecturaLocal.humSuelo);
+  display.print(" %");
+
+  display.setCursor(0, 36);
+  display.print("H.Amb:  ");
+  if (lecturaLocal.dhtValido) {
+    display.print(humAmbInt);
+    display.print(" %");
+  } else {
+    display.print("--");
+  }
+  if (bufCant > 0) {
+    display.print(" Q:");
+    display.print(bufCant);
+  }
+
+  display.setCursor(0, 52);
+  display.print("B:");
+  display.print(lecturaLocal.bomba ? "ON " : "OFF");
+  display.print(" N:");
+  display.print(lecturaLocal.nebulizador ? "ON" : "OFF");
+  display.print(" W:");
+  display.print(wifiOk ? "OK" : "--");
+
+  display.display();
+}
+
+// ============================================================================
+// FUNCIONES DE RED Y BUFFER OFFLINE (SOLO NÚCLEO 0)
+// ============================================================================
+
+void registrarExitoRed() {
+  backoffActualMs = 0;
+  redEnBackoffHasta = 0;
+}
+
+void registrarFalloRed() {
+  if (backoffActualMs == 0) {
+    backoffActualMs = BACKOFF_INICIAL_MS;
+  } else {
+    backoffActualMs = min(backoffActualMs * 2UL, BACKOFF_MAX_MS);
+  }
+  redEnBackoffHasta = millis() + backoffActualMs;
+  Serial.print("[NET] Pausa de respaldo HTTP por ");
+  Serial.print(backoffActualMs / 1000);
+  Serial.println(" s");
+}
+
+bool estaEnBackoff(unsigned long ahora) {
+  return (backoffActualMs > 0) && ((long)(redEnBackoffHasta - ahora) > 0);
+}
+
 String construirJSONDesde(const LecturaSensor& r) {
   String json;
   json.reserve(220);
@@ -243,9 +459,6 @@ String construirJSONDesde(const LecturaSensor& r) {
   return json;
 }
 
-/**
- * Guarda una lectura en el buffer circular FIFO estático (sin heap).
- */
 void guardarEnBufferOffline(const LecturaSensor& r) {
   int idx = (bufInicio + bufCantidad) % MAX_BUFFER_OFFLINE;
   if (bufCantidad == MAX_BUFFER_OFFLINE) {
@@ -254,122 +467,12 @@ void guardarEnBufferOffline(const LecturaSensor& r) {
     bufCantidad++;
   }
   bufferOffline[idx] = r;
+  actualizarEstadoRedCompartido(WiFi.status() == WL_CONNECTED, bufCantidad);
   Serial.print("[OFFLINE] Encolado en RAM (");
   Serial.print(bufCantidad);
   Serial.print("/");
   Serial.print(MAX_BUFFER_OFFLINE);
   Serial.println(")");
-}
-
-void conectarWiFiInicial() {
-  WiFi.mode(WIFI_STA);
-  WiFi.setAutoReconnect(true);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-
-  Serial.print("[WIFI] Conectando");
-  unsigned long inicio = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - inicio < 10000) {
-    delay(400);
-    Serial.print(".");
-  }
-
-  wifiEstabaConectado = (WiFi.status() == WL_CONNECTED);
-  if (wifiEstabaConectado) {
-    Serial.print("\n[WIFI] Conectado. IP: ");
-    Serial.println(WiFi.localIP());
-  } else {
-    Serial.println("\n[WIFI] Sin conexión inicial. Operando en modo autónomo.");
-  }
-}
-
-void aplicarActuadoresFisicos() {
-  if (paroEmergencia) {
-    lecturaActual.bomba = false;
-    lecturaActual.nebulizador = false;
-  }
-  digitalWrite(pinBomba, lecturaActual.bomba ? HIGH : LOW);
-  digitalWrite(pinNebulizador, lecturaActual.nebulizador ? HIGH : LOW);
-}
-
-/**
- * Redibuja el OLED únicamente cuando cambia algún valor visible (dirty flag).
- */
-void actualizarOLED(bool forzar = false) {
-  int tempDecimas = lecturaActual.dhtValido ? (int)roundf(lecturaActual.tempC * 10.0f) : -9999;
-  int humAmbInt   = lecturaActual.dhtValido ? (int)roundf(lecturaActual.humAmb) : -1;
-  bool wifiOk     = (WiFi.status() == WL_CONNECTED);
-
-  bool cambioPantalla = forzar || oledInicial ||
-                        (tempDecimas != oledTempDecimas) ||
-                        (humAmbInt != oledHumAmb) ||
-                        (lecturaActual.humSuelo != oledHumSuelo) ||
-                        (lecturaActual.luz != oledLuz) ||
-                        (lecturaActual.bomba != oledBomba) ||
-                        (lecturaActual.nebulizador != oledNeb) ||
-                        (wifiOk != oledWifi) ||
-                        (paroEmergencia != oledStop) ||
-                        (bufCantidad != oledBuf) ||
-                        (lecturaActual.dhtValido != oledDhtValido);
-
-  if (!cambioPantalla) return;
-
-  oledInicial     = false;
-  oledTempDecimas = tempDecimas;
-  oledHumAmb      = humAmbInt;
-  oledHumSuelo    = lecturaActual.humSuelo;
-  oledLuz         = lecturaActual.luz;
-  oledBomba       = lecturaActual.bomba;
-  oledNeb         = lecturaActual.nebulizador;
-  oledWifi        = wifiOk;
-  oledStop        = paroEmergencia;
-  oledBuf         = bufCantidad;
-  oledDhtValido   = lecturaActual.dhtValido;
-
-  display.clearDisplay();
-  display.setTextSize(1);
-
-  display.setCursor(0, 0);
-  display.print("Temp: ");
-  if (lecturaActual.dhtValido) {
-    display.print(lecturaActual.tempC, 1);
-    display.print(" C");
-  } else {
-    display.print("Error DHT");
-  }
-  if (paroEmergencia) display.print(" [STOP]");
-
-  display.setCursor(0, 12);
-  display.print("Luz:  ");
-  display.print(lecturaActual.luz);
-  display.print(" %");
-
-  display.setCursor(0, 24);
-  display.print("H.Suelo: ");
-  display.print(lecturaActual.humSuelo);
-  display.print(" %");
-
-  display.setCursor(0, 36);
-  display.print("H.Amb:  ");
-  if (lecturaActual.dhtValido) {
-    display.print(humAmbInt);
-    display.print(" %");
-  } else {
-    display.print("--");
-  }
-  if (bufCantidad > 0) {
-    display.print(" Q:");
-    display.print(bufCantidad);
-  }
-
-  display.setCursor(0, 52);
-  display.print("B:");
-  display.print(lecturaActual.bomba ? "ON " : "OFF");
-  display.print(" N:");
-  display.print(lecturaActual.nebulizador ? "ON" : "OFF");
-  display.print(" W:");
-  display.print(wifiOk ? "OK" : "--");
-
-  display.display();
 }
 
 void confirmarComandoACK(int cmdId) {
@@ -403,10 +506,6 @@ void confirmarComandoACK(int cmdId) {
   Serial.println(code);
 }
 
-/**
- * Parsea la lista de comandos de Django sin librerías externas, aplica cada
- * instrucción en hardware, envía su ACK y devuelve true si hubo al menos uno.
- */
 bool procesarComandos(const String& respuesta, bool exigirClavePending) {
   int cursor = 0;
   if (exigirClavePending) {
@@ -452,33 +551,15 @@ bool procesarComandos(const String& respuesta, bool exigirClavePending) {
     Serial.println(valor ? "ON" : "OFF");
 
     if (comando == "emergency_stop") {
-      paroEmergencia = valor;
-      if (paroEmergencia) {
-        modoManualBomba = false;
-        modoManualNebulizador = false;
-        tone(pinPiezo, 600, 600);
-      }
+      encolarComandoDesdeCore0(CMD_STOP, valor);
     } else if (comando == "modo_auto") {
-      paroEmergencia = false;
-      modoManualBomba = false;
-      modoManualNebulizador = false;
+      encolarComandoDesdeCore0(CMD_MODO_AUTO, true);
     } else if (comando == "bomba_agua") {
-      if (paroEmergencia) {
-        Serial.println("[CMD] Ignorado por E-STOP activo");
-      } else {
-        modoManualBomba = true;
-        lecturaActual.bomba = valor;
-      }
+      encolarComandoDesdeCore0(CMD_BOMBA, valor);
     } else if (comando == "nebulizador") {
-      if (paroEmergencia) {
-        Serial.println("[CMD] Ignorado por E-STOP activo");
-      } else {
-        modoManualNebulizador = true;
-        lecturaActual.nebulizador = valor;
-      }
+      encolarComandoDesdeCore0(CMD_NEB, valor);
     }
 
-    aplicarActuadoresFisicos();
     confirmarComandoACK(cmdId);
     ejecutado = true;
     cursor = valEnd;
@@ -488,12 +569,15 @@ bool procesarComandos(const String& respuesta, bool exigirClavePending) {
 }
 
 void emitirEcoInmediato() {
-  actualizarOLED(true);
-  if (lecturaActual.dhtValido) {
-    String ecoPayload = construirJSONDesde(lecturaActual);
+  // Espera 80 ms para garantizar que el Núcleo 1 ya aplicó el GPIO y actualizó sharedLectura
+  vTaskDelay(pdMS_TO_TICKS(80));
+  LecturaSensor snap = leerSnapshotEnCore0();
+  if (snap.dhtValido) {
+    String ecoPayload = construirJSONDesde(snap);
     if (enviarPayloadHTTP(ecoPayload, false)) {
       ultimoEnvioHTTP = millis();
-      registrarEstadoEnviado();
+      ultimoEnviado = snap;
+      tieneEnvioPrev = true;
     }
   }
 }
@@ -591,10 +675,6 @@ void consultarComandosRapido() {
   }
 }
 
-/**
- * Envía hasta 2 lecturas pendientes por ciclo al recuperar red,
- * sin bloquear el procesamiento de comandos en tiempo real.
- */
 void sincronizarBufferOffline() {
   if (bufCantidad == 0 || WiFi.status() != WL_CONNECTED || estaEnBackoff(millis())) return;
 
@@ -610,37 +690,104 @@ void sincronizarBufferOffline() {
       bufCantidad--;
       enviados++;
     } else {
-      break; // El fallo ya activó backoff; conserva el resto intacto
+      break;
     }
   }
-  if (enviados > 0) actualizarOLED();
+  actualizarEstadoRedCompartido(WiFi.status() == WL_CONNECTED, bufCantidad);
 }
 
-void evaluarControlAutonomo() {
-  if (!paroEmergencia) {
-    if (!modoManualBomba) {
-      if (lecturaActual.humSuelo < BOMBA_ON_HUMEDAD) {
-        lecturaActual.bomba = true;
-      } else if (lecturaActual.humSuelo >= BOMBA_OFF_HUMEDAD) {
-        lecturaActual.bomba = false;
+/**
+ * Tarea dedicada en Núcleo 0: toda la red HTTPS corre aquí en paralelo,
+ * sin congelar nunca la lectura de sensores ni el refresco de la pantalla OLED.
+ */
+void tareaRedCore0(void* param) {
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  Serial.println("[WIFI] Iniciando conexión en segundo plano (Núcleo 0)...");
+
+  for (;;) {
+    unsigned long ahora = millis();
+    bool wifiConectado = (WiFi.status() == WL_CONNECTED);
+
+    if (wifiConectado && !wifiEstabaConectado) {
+      wifiEstabaConectado = true;
+      registrarExitoRed();
+      actualizarEstadoRedCompartido(true, bufCantidad);
+      Serial.print("[WIFI] Conectado. IP: ");
+      Serial.println(WiFi.localIP());
+    } else if (!wifiConectado) {
+      if (wifiEstabaConectado) {
+        wifiEstabaConectado = false;
+        actualizarEstadoRedCompartido(false, bufCantidad);
+        Serial.println("[WIFI] Conexión perdida. Modo autónomo activo.");
+      }
+      if (ahora - ultimoReintentoWiFi >= INTERVALO_WIFI_MS) {
+        ultimoReintentoWiFi = ahora;
+        Serial.println("[WIFI] Reintentando conexión...");
+        WiFi.reconnect();
       }
     }
 
-    if (!modoManualNebulizador) {
-      if (!lecturaActual.dhtValido) {
-        lecturaActual.nebulizador = false; // Fail-safe ante fallo del DHT11
-      } else if (lecturaActual.tempC > NEB_ON_TEMP) {
-        if (!lecturaActual.nebulizador) {
-          tone(pinPiezo, 1000, 400); // Suena al dispararse la alerta, no en bucle infinito
+    if (!DEBUG_CALIBRACION) {
+      LecturaSensor snap = leerSnapshotEnCore0();
+
+      bool cambioSensor = !tieneEnvioPrev ||
+                          (fabsf(snap.tempC - ultimoEnviado.tempC) >= 0.5f) ||
+                          (fabsf(snap.humAmb - ultimoEnviado.humAmb) >= 1.0f) ||
+                          (abs(snap.humSuelo - ultimoEnviado.humSuelo) >= 1) ||
+                          (abs(snap.luz - ultimoEnviado.luz) >= 1);
+
+      bool cambioActuador = !tieneEnvioPrev ||
+                            (snap.bomba != ultimoEnviado.bomba) ||
+                            (snap.nebulizador != ultimoEnviado.nebulizador);
+
+      bool tocaEnviarPorCambio = (cambioSensor || cambioActuador) &&
+                                 (ahora - ultimoEnvioHTTP >= MIN_ENVIO_CAMBIO_MS);
+      bool tocaEnviarPeriodico = (ahora - ultimoEnvioHTTP >= INTERVALO_ENVIO_MS);
+
+      bool envioRealizado = false;
+
+      if (snap.dhtValido && (tocaEnviarPorCambio || tocaEnviarPeriodico)) {
+        if (wifiConectado && !estaEnBackoff(ahora)) {
+          ultimoEnvioHTTP = ahora;
+          sincronizarBufferOffline();
+
+          if (!estaEnBackoff(millis())) {
+            String payload = construirJSONDesde(snap);
+            Serial.println(payload);
+
+            if (enviarPayloadHTTP(payload, true)) {
+              ultimoEnviado = snap;
+              tieneEnvioPrev = true;
+              ultimoChequeoComandos = millis();
+              envioRealizado = true;
+            } else {
+              guardarEnBufferOffline(snap);
+            }
+          } else {
+            guardarEnBufferOffline(snap);
+          }
+        } else if (tocaEnviarPeriodico || cambioActuador) {
+          ultimoEnvioHTTP = ahora;
+          guardarEnBufferOffline(snap);
         }
-        lecturaActual.nebulizador = true;
-      } else if (lecturaActual.tempC <= NEB_OFF_TEMP) {
-        lecturaActual.nebulizador = false;
+      }
+
+      if (!envioRealizado && wifiConectado && !estaEnBackoff(millis()) &&
+          (millis() - ultimoChequeoComandos >= INTERVALO_COMANDOS_MS)) {
+        ultimoChequeoComandos = millis();
+        consultarComandosRapido();
       }
     }
+
+    vTaskDelay(pdMS_TO_TICKS(50)); // Cede CPU al watchdog de Core 0
   }
-  aplicarActuadoresFisicos();
 }
+
+// ============================================================================
+// ARRANQUE Y BUCLE EN TIEMPO REAL (NÚCLEO 1)
+// ============================================================================
 
 void setup() {
   Serial.begin(115200);
@@ -666,40 +813,29 @@ void setup() {
   display.setTextSize(1);
   display.setTextColor(SSD1306_WHITE);
   display.setCursor(0, 0);
-  display.println("SmartGarden v3");
-  display.println("Conectando WiFi...");
+  display.println("SmartGarden v4");
+  display.println("Dual-Core listo");
   display.display();
 
-  conectarWiFiInicial();
-  display.clearDisplay();
-  actualizarOLED(true);
+  // Lanza la red HTTPS en el Núcleo 0 con pila de 10 KB para TLS
+  xTaskCreatePinnedToCore(
+    tareaRedCore0,
+    "NetTaskCore0",
+    10240,
+    NULL,
+    1,
+    NULL,
+    0
+  );
 }
 
 void loop() {
   unsigned long ahora = millis();
 
-  // --- 0. GESTIÓN DE CONECTIVIDAD WI-FI ---
-  bool wifiConectado = (WiFi.status() == WL_CONNECTED);
-  if (wifiConectado && !wifiEstabaConectado) {
-    wifiEstabaConectado = true;
-    registrarExitoRed(); // Reconexión inmediata sin esperar backoff anterior
-    Serial.print("[WIFI] Reconectado. IP: ");
-    Serial.println(WiFi.localIP());
-    actualizarOLED();
-  } else if (!wifiConectado) {
-    if (wifiEstabaConectado) {
-      wifiEstabaConectado = false;
-      Serial.println("[WIFI] Conexión perdida. Modo autónomo activo.");
-      actualizarOLED();
-    }
-    if (ahora - ultimoReintentoWiFi >= INTERVALO_WIFI_MS) {
-      ultimoReintentoWiFi = ahora;
-      Serial.println("[WIFI] Reintentando conexión...");
-      WiFi.reconnect();
-    }
-  }
+  // 1. Aplica de inmediato cualquier comando remoto encolado desde Núcleo 0
+  procesarColaComandosCore1();
 
-  // --- 1. LECTURA RÁPIDA DE SENSORES ANALÓGICOS (CADA 500 ms) ---
+  // 2. Lectura rápida de sensores analógicos cada 300 ms
   bool sensoresActualizados = false;
   if (ahora - ultimoCicloADC >= INTERVALO_ADC_MS) {
     ultimoCicloADC = ahora;
@@ -707,92 +843,39 @@ void loop() {
     int rawLuz   = leerADCPromediado(pinLuz);
     int rawSuelo = leerADCPromediado(pinHumedadSuelo);
 
-    lecturaActual.luz      = mapearTresPuntos(rawLuz, LUZ_OSCURO, LUZ_MEDIO, LUZ_BRILLANTE);
-    lecturaActual.humSuelo = mapearTresPuntos(rawSuelo, SUELO_SECO, SUELO_MEDIO, SUELO_MOJADO);
-    sensoresActualizados   = true;
+    lecturaLocal.luz      = mapearTresPuntos(rawLuz, LUZ_OSCURO, LUZ_MEDIO, LUZ_BRILLANTE);
+    lecturaLocal.humSuelo = mapearTresPuntos(rawSuelo, SUELO_SECO, SUELO_MEDIO, SUELO_MOJADO);
+    sensoresActualizados  = true;
 
     if (DEBUG_CALIBRACION) {
       Serial.print("RAW Suelo: "); Serial.print(rawSuelo);
-      Serial.print(" ("); Serial.print(lecturaActual.humSuelo); Serial.print("%) | ");
+      Serial.print(" ("); Serial.print(lecturaLocal.humSuelo); Serial.print("%) | ");
       Serial.print("RAW Luz: "); Serial.print(rawLuz);
-      Serial.print(" ("); Serial.print(lecturaActual.luz); Serial.println("%)");
+      Serial.print(" ("); Serial.print(lecturaLocal.luz); Serial.println("%)");
     }
   }
 
-  // --- 2. LECTURA DEL DHT11 RESPETANDO SU FRECUENCIA FÍSICA (CADA 1.5 s) ---
+  // 3. Lectura del DHT11 sin aliasing de caché (forzada en simulador)
   if (ahora - ultimoCicloDHT >= INTERVALO_DHT_MS) {
     ultimoCicloDHT = ahora;
 
-    float tempC  = dht.readTemperature();
-    float humAmb = dht.readHumidity();
-    lecturaActual.dhtValido = !(isnan(tempC) || isnan(humAmb));
-    if (lecturaActual.dhtValido) {
-      lecturaActual.tempC  = tempC;
-      lecturaActual.humAmb = humAmb;
+    float tempC  = dht.readTemperature(false, MODO_SIMULADOR);
+    float humAmb = dht.readHumidity(false);
+    lecturaLocal.dhtValido = !(isnan(tempC) || isnan(humAmb));
+    if (lecturaLocal.dhtValido) {
+      lecturaLocal.tempC  = tempC;
+      lecturaLocal.humAmb = humAmb;
     }
     sensoresActualizados = true;
   }
 
   if (sensoresActualizados) {
     evaluarControlAutonomo();
-    actualizarOLED();
+    publicarLecturaDesdeCore1(lecturaLocal);
   }
 
-  if (DEBUG_CALIBRACION) return;
+  // Refresca OLED si cambió cualquier sensor, actuador, Wi-Fi o cola offline
+  actualizarOLED();
 
-  // --- 3. PRIORIDAD AL ENVÍO DE TELEMETRÍA POR CAMBIO O LATIDO PERIÓDICO ---
-  bool cambioSensor = !tieneEnvioPrev ||
-                      (fabsf(lecturaActual.tempC - ultimoEnviado.tempC) >= 0.5f) ||
-                      (fabsf(lecturaActual.humAmb - ultimoEnviado.humAmb) >= 2.0f) ||
-                      (abs(lecturaActual.humSuelo - ultimoEnviado.humSuelo) >= 2) ||
-                      (abs(lecturaActual.luz - ultimoEnviado.luz) >= 2);
-
-  bool cambioActuador = !tieneEnvioPrev ||
-                        (lecturaActual.bomba != ultimoEnviado.bomba) ||
-                        (lecturaActual.nebulizador != ultimoEnviado.nebulizador);
-
-  bool tocaEnviarPorCambio = (cambioSensor || cambioActuador) &&
-                             (ahora - ultimoEnvioHTTP >= MIN_ENVIO_CAMBIO_MS);
-  bool tocaEnviarPeriodico = (ahora - ultimoEnvioHTTP >= INTERVALO_ENVIO_MS);
-
-  bool envioRealizadoEnCiclo = false;
-
-  if (lecturaActual.dhtValido && (tocaEnviarPorCambio || tocaEnviarPeriodico)) {
-    if (wifiConectado && !estaEnBackoff(ahora)) {
-      ultimoEnvioHTTP = ahora;
-
-      // Primero drena hasta 2 registros antiguos si existen
-      sincronizarBufferOffline();
-
-      // Si el drenaje no activó backoff, envía la lectura actual
-      if (!estaEnBackoff(millis())) {
-        String payload = construirJSONDesde(lecturaActual);
-        Serial.println(payload);
-
-        if (enviarPayloadHTTP(payload, true)) {
-          registrarEstadoEnviado();
-          ultimoChequeoComandos = millis(); // El POST ya revisó pending_commands
-          envioRealizadoEnCiclo = true;
-        } else {
-          guardarEnBufferOffline(lecturaActual);
-          actualizarOLED();
-        }
-      } else {
-        guardarEnBufferOffline(lecturaActual);
-        actualizarOLED();
-      }
-    } else if (tocaEnviarPeriodico || cambioActuador) {
-      // Sin red o en backoff: respalda cada 5 s o ante cambio de actuador sin saturar la cola
-      ultimoEnvioHTTP = ahora;
-      guardarEnBufferOffline(lecturaActual);
-      actualizarOLED();
-    }
-  }
-
-  // --- 4. POLLING DE COMANDOS REMOTOS (SOLO SI NO HUBO POST EN ESTE CICLO) ---
-  if (!envioRealizadoEnCiclo && wifiConectado && !estaEnBackoff(ahora) &&
-      (ahora - ultimoChequeoComandos >= INTERVALO_COMANDOS_MS)) {
-    ultimoChequeoComandos = ahora;
-    consultarComandosRapido();
-  }
+  delay(20);
 }
