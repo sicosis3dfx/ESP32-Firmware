@@ -1,281 +1,295 @@
-/*
- * ============================================================================
- * SmartGarden IoT - Firmware Unificado para ESP32 DevKit V1
- * Ramo: Aplicaciones Móviles para IoT (TI3042)
- *
- * Incluye:
- *  - Lectura real de sensores: DHT11/DHT22, LDR (Luz) y Humedad de Suelo
- *  - Actuadores físicos: Motor DC 1 (Bomba), Motor DC 2 (Nebulizador), Piezo
- *  - Pantalla LCD 16x2 I2C (0x27)
- *  - Sincronización Wi-Fi en tiempo real con Firebase Realtime Database
- *    (compatible con Web-React y Client-Android, incluyendo Parada de Emergencia)
- * ============================================================================
- */
-
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <DHT.h>
 #include <WiFi.h>
 #include <HTTPClient.h>
-#include <Wire.h>
-#include <LiquidCrystal_I2C.h>
-#include <DHT.h>
+#include <WiFiClientSecure.h>
 
-// --- 1. CONFIGURACIÓN DE RED WI-FI (2.4 GHz) ---
-// En el laboratorio usa el Hotspot 2.4 GHz de tu celular
-const char* WIFI_SSID     = "TU_RED_WIFI";
-const char* WIFI_PASSWORD = "TU_PASSWORD_WIFI";
+// --- INTERRUPTORES DE ENTORNO ---
+#define MODO_SIMULADOR    true
+#define DEBUG_CALIBRACION false
 
-// --- 2. CONFIGURACIÓN DE FIREBASE REALTIME DATABASE ---
-const char* FIREBASE_HOST = "https://smartgarden-web-react-iot-default-rtdb.firebaseio.com";
-// Aislamiento Multi-Usuario: usa tu mismo usuario de SmartGarden (en minúsculas)
-const char* SMARTGARDEN_USUARIO = "sicosis3dfx";
+// --- CONFIGURACIÓN DE RED Y BACKEND ---
+const char*  WIFI_SSID   = "Wokwi-GUEST";
+const char*  WIFI_PASS   = "";
+const String BACKEND_URL = "https://smart-garden-api-django.vercel.app/api/iot/telemetry/";
+const char*  IOT_API_KEY = "pziP3UQnhEHCgSuvc7BVdXbF29JwMOe8";
 
-// --- 3. DEFINICIÓN DE PINES (ESP32 DevKit V1) ---
-#define DHTPIN  15
-// IMPORTANTE:
-//  - Kit físico azul del instituto -> DHT11
-//  - Simulador Velxio (sensor blanco) -> DHT22
+// --- CONFIGURACIÓN OLED SSD1306 (I2C: SDA=GPIO21, SCL=GPIO22) ---
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+#define OLED_RESET    -1
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+
+// --- 1. DEFINICIÓN DE PINES SEGUROS (ESP32 DevKit V1) ---
+#define DHTPIN  4
 #define DHTTYPE DHT11
 
-const int PIN_LUZ           = 35; // LDR (ADC1 - compatible con Wi-Fi)
-// Movido de GPIO 2 a GPIO 34 (ADC1) porque en el ESP32 físico el ADC2 se bloquea al usar Wi-Fi
-const int PIN_HUMEDAD_SUELO = 34; // Sensor de humedad de suelo (ADC1)
+const int pinHumedadSuelo = 34; // ADC1_CH6 (seguro con Wi-Fi)
+const int pinLuz          = 35; // ADC1_CH7 (seguro con Wi-Fi)
+const int pinBomba        = 25; // Señal hacia 2N2222 de la bomba
+const int pinPiezo        = 26; // Buzzer piezoeléctrico
+const int pinNebulizador  = 27; // Señal hacia 2N2222 del nebulizador
 
-const int PIN_BOMBA         = 25; // Motor DC 1: Bomba de agua (vía transistor + diodo 1N4007)
-const int PIN_PIEZO         = 26; // Buzzer / Alarma sonora
-const int PIN_NEBULIZADOR   = 27; // Motor DC 2: Nebulizador / Dosificador (vía transistor + diodo)
-const int PIN_LED_ESTADO    = 2;  // LED azul integrado (encendido = Wi-Fi conectado)
+// --- 2. CONSTANTES DE CALIBRACIÓN (3 PUNTOS: 0%, 50%, 100%) ---
+#if MODO_SIMULADOR
+  const int SUELO_SECO     = 0;
+  const int SUELO_MEDIO    = 1725;
+  const int SUELO_MOJADO   = 3933;
 
-// Umbrales autónomos locales (respaldo si no hay control manual)
-const int   UMBRAL_SUELO_SECO_PCT = 30;
-const float UMBRAL_CALOR_CRITICO  = 35.0;
-const float UMBRAL_HELADA_C       = 0.0;
+  const int LUZ_OSCURO     = 4095;
+  const int LUZ_MEDIO      = 2037;
+  const int LUZ_BRILLANTE  = 178;
+#else
+  const int SUELO_SECO     = 3200;
+  const int SUELO_MEDIO    = 2200;
+  const int SUELO_MOJADO   = 1200;
 
+  const int LUZ_OSCURO     = 200;
+  const int LUZ_MEDIO      = 2000;
+  const int LUZ_BRILLANTE  = 3800;
+#endif
+
+// --- 3. UMBRALES CON HISTÉRESIS ---
+const int   BOMBA_ON_HUMEDAD   = 30;
+const int   BOMBA_OFF_HUMEDAD  = 45;
+const float NEB_ON_TEMP        = 35.0;
+const float NEB_OFF_TEMP       = 32.0;
+
+// --- ESTADO GLOBAL Y TEMPORIZADORES ---
 DHT dht(DHTPIN, DHTTYPE);
-// Pantalla LCD 16x2 I2C (en ESP32: SDA -> GPIO 21, SCL -> GPIO 22)
-LiquidCrystal_I2C lcd(0x27, 16, 2);
+bool estadoBomba = false;
+bool estadoNebulizador = false;
 
-unsigned long ultimoCicloMs = 0;
-const unsigned long INTERVALO_CICLO_MS = 2000; // Cada 2 segundos
+unsigned long ultimoCicloLectura  = 0;
+unsigned long ultimoEnvioHTTP     = 0;
+unsigned long ultimoReintentoWiFi = 0;
 
-// Últimas lecturas válidas del DHT para no detener el sistema si falla un pulso
-float ultimaTemperaturaC    = 24.0;
-float ultimaHumedadAmbiente = 55.0;
+const unsigned long INTERVALO_LECTURA_MS = 2000;  // Sensores y OLED cada 2 s
+const unsigned long INTERVALO_ENVIO_MS   = 5000;  // HTTP POST cada 5 s
+const unsigned long INTERVALO_WIFI_MS    = 15000; // Reintento Wi-Fi cada 15 s
 
-// Estado de actuadores comandado remotamente desde Web / Android
-bool remotoBombaAgua        = false;
-bool remotoNebulizador      = false;
-bool remotoParadaEmergencia = false;
+int mapearTresPuntos(int valor, int p0, int p50, int p100) {
+  float resultado;
+  if (p0 < p100) {
+    if (valor <= p50) {
+      resultado = (float)(valor - p0) * 50.0 / (p50 - p0);
+    } else {
+      resultado = 50.0 + (float)(valor - p50) * 50.0 / (p100 - p50);
+    }
+  } else {
+    if (valor >= p50) {
+      resultado = (float)(p0 - valor) * 50.0 / (p0 - p50);
+    } else {
+      resultado = 50.0 + (float)(p50 - valor) * 50.0 / (p50 - p100);
+    }
+  }
+  return constrain((int)round(resultado), 0, 100);
+}
 
-void conectarWiFi();
-void enviarTelemetriaFirebase(float temp, float humSuelo, float humAmb, float luz);
-void consultarActuadoresFirebase();
+void conectarWiFiInicial() {
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+
+  Serial.print("Conectando a Wi-Fi");
+  unsigned long inicio = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - inicio < 10000) {
+    delay(500);
+    Serial.print(".");
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.print("\nWi-Fi conectado. IP: ");
+    Serial.println(WiFi.localIP());
+  } else {
+    Serial.println("\nSin Wi-Fi por ahora. Operando en modo local autónomo.");
+  }
+}
+
+void enviarTelemetriaHTTP(const String& payload) {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("[HTTP] Omitido: sin conexión Wi-Fi");
+    return;
+  }
+
+  WiFiClientSecure client;
+  client.setInsecure();
+
+  HTTPClient http;
+  http.setTimeout(8000); // 8 s para absorber cold starts de Vercel
+
+  if (!http.begin(client, BACKEND_URL)) {
+    Serial.println("[HTTP] Error al inicializar URL");
+    return;
+  }
+
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("X-API-Key", IOT_API_KEY);
+
+  int codigoHTTP = http.POST(payload);
+
+  if (codigoHTTP > 0) {
+    Serial.print("[HTTP] POST enviado - Código: ");
+    Serial.println(codigoHTTP);
+  } else {
+    Serial.print("[HTTP] Error de envío: ");
+    Serial.println(http.errorToString(codigoHTTP));
+  }
+
+  http.end();
+}
+
+String construirJSON(bool dhtValido, float temp, float humAmb, int humSuelo, int luz) {
+  String json = "{\"nodo\":\"nodo_central_01\",\"sensores\":{\"temperatura\":";
+  json += dhtValido ? String(temp, 1) : "null";
+  json += ",\"humedadAmbiente\":";
+  json += dhtValido ? String((int)humAmb) : "null";
+  json += ",\"humedadSuelo\":";
+  json += String(humSuelo);
+  json += ",\"luzSolar\":";
+  json += String(luz);
+  json += "},\"actuadores\":{\"bombaAgua\":";
+  json += estadoBomba ? "true" : "false";
+  json += ",\"nebulizador\":";
+  json += estadoNebulizador ? "true" : "false";
+  json += "}}";
+  return json;
+}
 
 void setup() {
   Serial.begin(115200);
   dht.begin();
 
-  pinMode(PIN_BOMBA, OUTPUT);
-  pinMode(PIN_PIEZO, OUTPUT);
-  pinMode(PIN_NEBULIZADOR, OUTPUT);
-  pinMode(PIN_LED_ESTADO, OUTPUT);
+  analogReadResolution(12);
+  analogSetAttenuation(ADC_11db);
 
-  digitalWrite(PIN_BOMBA, LOW);
-  digitalWrite(PIN_NEBULIZADOR, LOW);
-  digitalWrite(PIN_LED_ESTADO, LOW);
+  pinMode(pinBomba, OUTPUT);
+  pinMode(pinPiezo, OUTPUT);
+  pinMode(pinNebulizador, OUTPUT);
+  digitalWrite(pinBomba, LOW);
+  digitalWrite(pinPiezo, LOW);
+  digitalWrite(pinNebulizador, LOW);
 
-  lcd.init();
-  lcd.backlight();
-  lcd.setCursor(0, 0);
-  lcd.print("SmartGarden IoT");
-  lcd.setCursor(0, 1);
-  lcd.print("Conectando WiFi");
+  Wire.begin(21, 22);
+  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+    Serial.println(F("Fallo al iniciar SSD1306"));
+    for (;;);
+  }
 
-  Serial.println("\n[SmartGarden ESP32] Iniciando sistema...");
-  conectarWiFi();
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(0, 0);
+  display.println("SmartGarden Init");
+  display.println("Conectando WiFi...");
+  display.display();
 
-  delay(1000);
-  lcd.clear();
+  conectarWiFiInicial();
+  display.clearDisplay();
 }
 
 void loop() {
-  // Reconectar Wi-Fi automáticamente si se cae
-  if (WiFi.status() != WL_CONNECTED) {
-    digitalWrite(PIN_LED_ESTADO, LOW);
-    conectarWiFi();
+  unsigned long ahora = millis();
+
+  if (WiFi.status() != WL_CONNECTED && (ahora - ultimoReintentoWiFi >= INTERVALO_WIFI_MS)) {
+    ultimoReintentoWiFi = ahora;
+    Serial.println("[WiFi] Reintentando conexión...");
+    WiFi.reconnect();
   }
 
-  if (millis() - ultimoCicloMs >= INTERVALO_CICLO_MS) {
-    ultimoCicloMs = millis();
-
-    // --- 1. TEMPERATURA Y HUMEDAD AMBIENTE (DHT11/DHT22) ---
-    float tempLeida = dht.readTemperature();
-    float humAmbLeida = dht.readHumidity();
-
-    if (!isnan(tempLeida) && !isnan(humAmbLeida)) {
-      ultimaTemperaturaC    = tempLeida;
-      ultimaHumedadAmbiente = humAmbLeida;
-    } else {
-      Serial.println("[Sensor] Advertencia: fallo lectura DHT, usando ultimo valor valido.");
-    }
-
-    // --- 2. LUZ (LDR) ---
-    int lecturaLuz = analogRead(PIN_LUZ);
-    int porcentajeLuz = constrain(map(lecturaLuz, 0, 4095, 100, 0), 0, 100);
-
-    // --- 3. HUMEDAD DE SUELO ---
-    int lecturaHumedad = analogRead(PIN_HUMEDAD_SUELO);
-    // Si tu sonda marca al revés (seco=4095, mojado=0), cambia (0, 4095, 0, 100) por (0, 4095, 100, 0)
-    int porcentajeHumedadSuelo = constrain(map(lecturaHumedad, 0, 4095, 0, 100), 0, 100);
-
-    // --- 4. CONSULTAR COMANDOS REMOTOS (Web / Android vía Firebase) ---
-    consultarActuadoresFirebase();
-
-    // --- 5. LÓGICA DE ACTUACIÓN (Remoto + Autónomo + Parada de Emergencia) ---
-    bool estadoBomba = false;
-    bool estadoNebulizador = false;
-
-    if (remotoParadaEmergencia) {
-      // Corte total de seguridad ordenado desde la App o la Web
-      digitalWrite(PIN_BOMBA, LOW);
-      digitalWrite(PIN_NEBULIZADOR, LOW);
-      noTone(PIN_PIEZO);
-    } else {
-      // Bomba (Motor DC 1): se activa si la app/web la enciende O si el suelo está seco (< 30%)
-      estadoBomba = remotoBombaAgua || (porcentajeHumedadSuelo < UMBRAL_SUELO_SECO_PCT);
-      digitalWrite(PIN_BOMBA, estadoBomba ? HIGH : LOW);
-
-      // Nebulizador (Motor DC 2): se activa si la app/web lo enciende O si hay calor crítico (> 35°C)
-      estadoNebulizador = remotoNebulizador || (ultimaTemperaturaC > UMBRAL_CALOR_CRITICO);
-      digitalWrite(PIN_NEBULIZADOR, estadoNebulizador ? HIGH : LOW);
-
-      // Alarma sonora (Piezo) por calor crítico o riesgo de helada
-      if (ultimaTemperaturaC > UMBRAL_CALOR_CRITICO || ultimaTemperaturaC <= UMBRAL_HELADA_C) {
-        tone(PIN_PIEZO, 1000, 400);
-      }
-    }
-
-    // --- 6. ACTUALIZACIÓN DE INTERFAZ LOCAL (LCD 16x2) ---
-    if (remotoParadaEmergencia) {
-      lcd.setCursor(0, 0);
-      lcd.print("PARADA EMERGENC.");
-      lcd.setCursor(0, 1);
-      lcd.print("Actuadores OFF  ");
-    } else {
-      lcd.setCursor(0, 0);
-      lcd.print("T:");
-      lcd.print(ultimaTemperaturaC, 1);
-      lcd.print("C L:");
-      lcd.print(porcentajeLuz);
-      lcd.print("%   ");
-
-      lcd.setCursor(0, 1);
-      lcd.print("Hs:");
-      lcd.print(porcentajeHumedadSuelo);
-      lcd.print("% Ha:");
-      lcd.print((int)ultimaHumedadAmbiente);
-      lcd.print("%   ");
-    }
-
-    // --- 7. ENVÍO EN TIEMPO REAL A FIREBASE (Web & Android) ---
-    enviarTelemetriaFirebase(
-      ultimaTemperaturaC,
-      (float)porcentajeHumedadSuelo,
-      ultimaHumedadAmbiente,
-      (float)porcentajeLuz
-    );
-
-    // --- 8. MONITOR SERIAL (Diagnóstico JSON) ---
-    Serial.print("{\"nodo\":\"ESP32-SmartGarden-01\",\"sensores\":{\"temperatura\":");
-    Serial.print(ultimaTemperaturaC, 1);
-    Serial.print(",\"humedadSuelo\":");
-    Serial.print(porcentajeHumedadSuelo);
-    Serial.print(",\"humedadAmbiente\":");
-    Serial.print(ultimaHumedadAmbiente, 1);
-    Serial.print(",\"luzSolar\":");
-    Serial.print(porcentajeLuz);
-    Serial.print("},\"actuadores\":{\"bombaAgua\":");
-    Serial.print(estadoBomba ? "true" : "false");
-    Serial.print(",\"nebulizador\":");
-    Serial.print(estadoNebulizador ? "true" : "false");
-    Serial.print(",\"paradaEmergencia\":");
-    Serial.print(remotoParadaEmergencia ? "true" : "false");
-    Serial.println("}}");
+  if (ahora - ultimoCicloLectura < INTERVALO_LECTURA_MS) {
+    return;
   }
-}
+  ultimoCicloLectura = ahora;
 
-void conectarWiFi() {
-  Serial.print("[Wi-Fi] Conectando a: ");
-  Serial.println(WIFI_SSID);
+  // --- 1. LECTURA Y CALIBRACIÓN DE SENSORES ---
+  float temperaturaC = dht.readTemperature();
+  float humedadAmbiente = dht.readHumidity();
+  bool dhtValido = !(isnan(temperaturaC) || isnan(humedadAmbiente));
 
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  int rawLuz = analogRead(pinLuz);
+  int rawSuelo = analogRead(pinHumedadSuelo);
 
-  int intentos = 0;
-  while (WiFi.status() != WL_CONNECTED && intentos < 20) {
-    delay(500);
-    Serial.print(".");
-    intentos++;
+  int porcentajeLuz = mapearTresPuntos(rawLuz, LUZ_OSCURO, LUZ_MEDIO, LUZ_BRILLANTE);
+  int porcentajeHumedadSuelo = mapearTresPuntos(rawSuelo, SUELO_SECO, SUELO_MEDIO, SUELO_MOJADO);
+
+  if (DEBUG_CALIBRACION) {
+    Serial.print("RAW Suelo: "); Serial.print(rawSuelo);
+    Serial.print(" ("); Serial.print(porcentajeHumedadSuelo); Serial.print("%) | ");
+    Serial.print("RAW Luz: "); Serial.print(rawLuz);
+    Serial.print(" ("); Serial.print(porcentajeLuz); Serial.println("%)");
   }
 
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.println("\n[Wi-Fi] Conectado exitosamente.");
-    Serial.print("[Wi-Fi] IP asignada: ");
-    Serial.println(WiFi.localIP());
-    digitalWrite(PIN_LED_ESTADO, HIGH);
+  // --- 2. LÓGICA DE ACTUACIÓN CON HISTÉRESIS Y FALLO SEGURO ---
+  if (porcentajeHumedadSuelo < BOMBA_ON_HUMEDAD) {
+    estadoBomba = true;
+  } else if (porcentajeHumedadSuelo >= BOMBA_OFF_HUMEDAD) {
+    estadoBomba = false;
+  }
+  digitalWrite(pinBomba, estadoBomba ? HIGH : LOW);
+
+  if (!dhtValido) {
+    estadoNebulizador = false;
+  } else if (temperaturaC > NEB_ON_TEMP) {
+    estadoNebulizador = true;
+    tone(pinPiezo, 1000, 400);
+  } else if (temperaturaC <= NEB_OFF_TEMP) {
+    estadoNebulizador = false;
+  }
+  digitalWrite(pinNebulizador, estadoNebulizador ? HIGH : LOW);
+
+  // --- 3. ACTUALIZACIÓN DE OLED ---
+  display.clearDisplay();
+  display.setTextSize(1);
+
+  display.setCursor(0, 0);
+  display.print("Temp: ");
+  if (dhtValido) {
+    display.print(temperaturaC, 1);
+    display.print(" C");
   } else {
-    Serial.println("\n[Wi-Fi] Sin conexion (modo autonomo local activo). Reintentando luego...");
-  }
-}
-
-void enviarTelemetriaFirebase(float temp, float humSuelo, float humAmb, float luz) {
-  if (WiFi.status() != WL_CONNECTED) return;
-
-  HTTPClient http;
-  String url = String(FIREBASE_HOST) + "/telemetria/" + String(SMARTGARDEN_USUARIO) + "/actual.json";
-
-  http.begin(url);
-  http.setTimeout(2500);
-  http.addHeader("Content-Type", "application/json");
-
-  // PATCH actualiza los sensores sin sobrescribir /actual/actuadores si la Web/App escribieron ahí
-  String payload = "{";
-  payload += "\"temperatura\":" + String(temp, 1) + ",";
-  payload += "\"humedad\":" + String(humSuelo, 1) + ",";
-  payload += "\"humedadAmbiente\":" + String(humAmb, 1) + ",";
-  payload += "\"luz\":" + String(luz, 1) + ",";
-  payload += "\"nodo\":\"ESP32-SmartGarden-01\",";
-  payload += "\"user\":\"" + String(SMARTGARDEN_USUARIO) + "\"";
-  payload += "}";
-
-  int httpCode = http.PATCH(payload);
-
-  if (httpCode <= 0) {
-    Serial.print("[Firebase Error PUT/PATCH] Codigo HTTP: ");
-    Serial.println(httpCode);
+    display.print("Error DHT");
   }
 
-  http.end();
-}
+  display.setCursor(0, 12);
+  display.print("Luz:  ");
+  display.print(porcentajeLuz);
+  display.print(" %");
 
-void consultarActuadoresFirebase() {
-  if (WiFi.status() != WL_CONNECTED) return;
+  display.setCursor(0, 24);
+  display.print("H.Suelo: ");
+  display.print(porcentajeHumedadSuelo);
+  display.print(" %");
 
-  HTTPClient http;
-  String url = String(FIREBASE_HOST) + "/telemetria/" + String(SMARTGARDEN_USUARIO) + "/actuadores.json";
+  display.setCursor(0, 36);
+  display.print("H.Amb:  ");
+  if (dhtValido) {
+    display.print((int)humedadAmbiente);
+    display.print(" %");
+  } else {
+    display.print("--");
+  }
 
-  http.begin(url);
-  http.setTimeout(2500);
-  int httpCode = http.GET();
+  display.setCursor(0, 52);
+  display.print("B:");
+  display.print(estadoBomba ? "ON " : "OFF");
+  display.print(" N:");
+  display.print(estadoNebulizador ? "ON" : "OFF");
+  display.print(" W:");
+  display.print(WiFi.status() == WL_CONNECTED ? "OK" : "--");
 
-  if (httpCode == HTTP_CODE_OK) {
-    String respuesta = http.getString();
-    respuesta.replace(" ", "");
+  display.display();
 
-    if (respuesta != "null" && respuesta.length() > 2) {
-      remotoParadaEmergencia = (respuesta.indexOf("\"paradaEmergencia\":true") >= 0);
-      remotoBombaAgua        = (respuesta.indexOf("\"bombaAgua\":true") >= 0);
-      remotoNebulizador      = (respuesta.indexOf("\"nebulizador\":true") >= 0);
+  // --- 4. CONSTRUCCIÓN Y ENVÍO DE TELEMETRÍA ---
+  if (!DEBUG_CALIBRACION) {
+    String payload = construirJSON(dhtValido, temperaturaC, humedadAmbiente, porcentajeHumedadSuelo, porcentajeLuz);
+    Serial.println(payload);
+
+    // Solo enviamos al backend si el DHT leyó bien para evitar 400 por temperatura null
+    if (dhtValido && (ahora - ultimoEnvioHTTP >= INTERVALO_ENVIO_MS)) {
+      ultimoEnvioHTTP = ahora;
+      enviarTelemetriaHTTP(payload);
     }
   }
-
-  http.end();
 }
