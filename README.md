@@ -2,6 +2,8 @@
 
 Firmware desarrollado en C/C++ (Arduino / FreeRTOS) para la placa **ESP32 DevKit V1**, con arquitectura **Dual-Core** de baja latencia para lectura de sensores ambientales, visualización local en pantalla **OLED SSD1306**, control autónomo y remoto de actuadores, almacenamiento temporal offline y comunicación segura **HTTPS** hacia el backend **Django REST (Vercel) + Supabase**.
 
+* **Simulación en Vivo (Velxio):** [https://velxio.dev/estebanescaratedual/smartgarden/](https://velxio.dev/estebanescaratedual/smartgarden/)
+
 ---
 
 ## 🏗️ Arquitectura Dual-Core FreeRTOS
