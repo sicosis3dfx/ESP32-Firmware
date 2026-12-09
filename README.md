@@ -76,3 +76,13 @@ const char*  IOT_API_KEY   = "IOT_API_KEY"; // Reemplazar localmente con la clav
 1. Cambia `#define MODO_SIMULADOR` a `false` para activar las curvas de calibración de 3 puntos (`0%`, `50%`, `100%`) de sensores físicos reales.
 2. Configura `WIFI_SSID` y `WIFI_PASS` con una red **Wi-Fi 2.4 GHz**.
 3. Opcionalmente activa `#define DEBUG_CALIBRACION true` y abre el Monitor Serial a `115200` baudios para ajustar las constantes `SUELO_*` y `LUZ_*` según tu sustrato y LDR.
+
+---
+
+## 👥 Equipo e Información Académica
+
+* **Integrantes:** Alexander Cortés y Angelo Zamora
+* **Asignatura:** Aplicaciones Móviles para IoT (`TI3042`)
+* **Docente:** Sebastián Morales Torres
+* **Evaluación:** Sumativa Unidad 3
+
