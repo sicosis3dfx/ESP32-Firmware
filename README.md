@@ -1,85 +1,78 @@
-# SmartGarden IoT — Firmware ESP32
+# SmartGarden IoT — Firmware ESP32 (`nodo_central_01` v4)
 
-Firmware desarrollado en C/C++ (Arduino IDE) para la placa **ESP32 DevKit V1**, encargado de la lectura física de sensores ambientales, visualización local en LCD 16x2 I2C, control de actuadores (motores DC vía transistores + buzzer) y sincronización Wi-Fi en tiempo real con **Firebase Realtime Database**.
-
----
-
-## 🔌 Diagrama de Conexiones y Pines (Pinout)
-
-| Componente | Tipo | Pin ESP32 | Descripción |
-| :--- | :--- | :--- | :--- |
-| **DHT11 / DHT22** | Sensor Digital | **GPIO 15 (D15)** | Temperatura y Humedad Ambiental (`DHT11` físico azul, `DHT22` en Velxio) |
-| **Fotoresistencia (LDR)** | Sensor Analógico | **GPIO 35 (ADC1)** | Medición de luminosidad / radiación solar (`0 - 100%`) |
-| **Humedad de Suelo** | Sensor Analógico | **GPIO 34 (ADC1)** | Medición de humedad del sustrato *(se usa ADC1 para no chocar con el Wi-Fi)* |
-| **Motor DC 1 (Bomba)** | Actuador Digital | **GPIO 25 (D25)** | Bomba de agua (conectar vía transistor + resistencia de base + diodo `1N4007`) |
-| **Piezo / Buzzer** | Actuador Sonoro | **GPIO 26 (D26)** | Alarma sonora por calor crítico (`> 35°C`) o riesgo de helada (`<= 0°C`) |
-| **Motor DC 2 (Nebulizador)** | Actuador Digital | **GPIO 27 (D27)** | Simula dosificador / nebulizador (vía transistor + resistencia + diodo `1N4007`) |
-| **Pantalla LCD 16x2 I2C** | Bus I2C (`0x27`) | **GPIO 21 / 22** | `SDA -> GPIO 21`, `SCL -> GPIO 22` |
-| **LED de Estado** | Indicador Visual | **GPIO 2** | LED integrado (Encendido = Wi-Fi conectado) |
+Firmware desarrollado en C/C++ (Arduino / FreeRTOS) para la placa **ESP32 DevKit V1**, con arquitectura **Dual-Core** de baja latencia para lectura de sensores ambientales, visualización local en pantalla **OLED SSD1306**, control autónomo y remoto de actuadores, almacenamiento temporal offline y comunicación segura **HTTPS** hacia el backend **Django REST (Vercel) + Supabase**.
 
 ---
 
-## 📚 Librerías Requeridas (Arduino IDE)
+## 🏗️ Arquitectura Dual-Core FreeRTOS
 
-Instala estas librerías desde el **Gestor de Bibliotecas** (`Ctrl+Shift+I`):
-- `LiquidCrystal I2C` (ej. Frank de Brabander)
-- `DHT sensor library` (Adafruit)
-- `Adafruit Unified Sensor` (Adafruit)
+El firmware separa físicamente las tareas de tiempo real de las operaciones de red para evitar congelamientos durante handshakes TLS:
 
-*(Las librerías `WiFi.h`, `HTTPClient.h` y `Wire.h` ya vienen incluidas con el paquete de placa ESP32).*
+* **Núcleo 1 (`loop()` — Tiempo Real Hardware):**
+  * Muestreo ADC de 12 bits (`ADC_11db`) cada `300 ms` con **media recortada de 5 muestras** (descarta mínimo y máximo, promedia los 3 centrales).
+  * Lectura de `DHT11` cada `1000 ms` en simulador (`force = true`) o `2050 ms` en hardware físico, con validación `isnan()` (*fail-safe* de nebulizador si el sensor falla).
+  * Control autónomo con histéresis y jerarquía estricta: **`E-STOP` > `modoManual*` (remoto) > Control autónomo**.
+    * **Bomba de agua:** ON si humedad de suelo `< 30%`, OFF si `>= 45%`.
+    * **Nebulizador:** ON si temperatura `> 35.0 °C` (con alerta sonora única en piezo), OFF si `<= 32.0 °C`.
+  * Refresco de pantalla OLED optimizado mediante *dirty flag* (solo escribe por I2C cuando cambia algún dato visible).
+
+* **Núcleo 0 (`tareaRedCore0` — Pila 10 KB dedicada a Red/TLS):**
+  * Transporte HTTPS sobre **`HTTP/1.0` + `Connection: close` + `client.stop()`** autenticado con cabecera `X-API-Key`.
+  * **Envío por variación:** Dispara `POST /api/iot/telemetry/` ante cambios relevantes (cooldown mínimo `700 ms`) o latido periódico cada `5000 ms`.
+  * **Control bidireccional con ACK:** Lee `pending_commands` desde la respuesta del `POST` (y polling complementario `GET /api/iot/commands/?nodo=...` cada `3000 ms`), encola hacia el Núcleo 1 mediante spinlock `portMUX_TYPE`, confirma con `POST /api/iot/commands/<id>/ack/` y envía un **eco inmediato** de telemetría tras aplicar el GPIO (`80 ms`).
+  * **Buffer Offline FIFO estático:** Arreglo de `30` estructuras `LecturaSensor` en RAM (~600 bytes fijos, sin fragmentación de heap) con drenaje progresivo al recuperar conectividad.
+  * **Backoff exponencial:** Pausa reintentos ante fallos de red/DNS (`4 s → 8 s → 16 s → 25 s`) sin bloquear nunca el Núcleo 1.
 
 ---
 
-## ⚙️ Configuración Rápida antes de Subir
+## 🔌 Diagrama de Conexiones y Pines (ESP32 DevKit V1)
 
-En [smartgarden_esp32.ino](smartgarden_esp32.ino), edita únicamente:
+| Componente | Pin ESP32 | Notas Técnicas |
+| :--- | :--- | :--- |
+| **Sensor DHT11 (Temp / Hum. Amb.)** | `GPIO 4` | Pin digital de datos |
+| **Sensor Humedad de Suelo** | `GPIO 34` | `ADC1_CH6` (solo entrada; bloque ADC1 sin conflicto con Wi-Fi) |
+| **Fotoresistencia / LDR** | `GPIO 35` | `ADC1_CH7` (solo entrada; bloque ADC1 sin conflicto con Wi-Fi) |
+| **Actuador Bomba de Agua** | `GPIO 25` | Salida digital hacia etapa de potencia NPN `2N2222` (arranque `LOW`) |
+| **Buzzer Piezoeléctrico** | `GPIO 26` | Alerta sonora por alta temperatura y tono grave en `E-STOP` |
+| **Actuador Nebulizador** | `GPIO 27` | Salida digital hacia etapa de potencia NPN `2N2222` (arranque `LOW`) |
+| **Pantalla OLED SSD1306 (128×64)** | `GPIO 21` / `GPIO 22` | Bus I2C (`SDA = 21`, `SCL = 22`, dirección `0x3C`) |
+
+---
+
+## 📚 Librerías Requeridas (Arduino IDE / Velxio)
+
+Instala desde el **Gestor de Bibliotecas**:
+* `Adafruit GFX Library`
+* `Adafruit SSD1306`
+* `DHT sensor library` (Adafruit)
+* `Adafruit Unified Sensor` (dependencia de DHT)
+
+*(Las librerías `WiFi.h`, `HTTPClient.h`, `WiFiClientSecure.h` y `Wire.h` vienen incluidas en el core de ESP32).*
+
+---
+
+## ⚙️ Configuración y Portabilidad (Simulador ↔ Placa Física)
+
+En [smartgarden_esp32.ino](smartgarden_esp32.ino), configura únicamente las constantes de entorno antes de compilar:
 
 ```cpp
-// 1. Red Wi-Fi (usa el Hotspot 2.4 GHz de tu celular en el laboratorio)
-const char* WIFI_SSID     = "TU_RED_WIFI";
-const char* WIFI_PASSWORD = "TU_PASSWORD_WIFI";
+// --- INTERRUPTORES DE ENTORNO ---
+#define MODO_SIMULADOR    true   // true = Velxio | false = sensores físicos en laboratorio
+#define DEBUG_CALIBRACION false  // true = imprime RAW del ADC en Serial y pausa envío HTTP
 
-// 2. Usuario de SmartGarden (en minúsculas, igual que en la App y Web)
-const char* SMARTGARDEN_USUARIO = "sicosis3dfx";
-
-// 3. Tipo de sensor DHT
-#define DHTTYPE DHT11 // Usa DHT11 para el sensor azul físico, o DHT22 en Velxio
+// --- CONFIGURACIÓN DE RED, NODO Y BACKEND ---
+const char*  WIFI_SSID     = "Wokwi-GUEST"; // Red 2.4 GHz en placa física
+const char*  WIFI_PASS     = "";            // Contraseña Wi-Fi local
+const String NODO_ID       = "nodo_central_01";
+const String BACKEND_BASE  = "https://smart-garden-api-django.vercel.app";
+const char*  IOT_API_KEY   = "IOT_API_KEY"; // Reemplazar localmente con la clave privada X-API-Key
 ```
 
----
+### Política de Secretos (Zero-Leak / ISO 27000)
+* **Nunca** subas la clave real de `IOT_API_KEY` ni contraseñas reales de Wi-Fi (`WIFI_SSID` / `WIFI_PASS`) al repositorio Git ni al entregable académico.
+* En el código versionado se mantiene el placeholder `"IOT_API_KEY"`; al ejecutar en **Velxio** o flashear una placa física, reemplaza localmente la constante con tu clave configurada en Vercel.
 
-## 📡 Protocolo en Tiempo Real (Firebase RTDB)
-
-Cada 2 segundos, el ESP32 realiza:
-1. **`PATCH /telemetria/<SMARTGARDEN_USUARIO>/actual.json`**: publica `temperatura`, `humedad` (suelo), `humedadAmbiente`, `luz` y `nodo`.
-2. **`GET /telemetria/<SMARTGARDEN_USUARIO>/actuadores.json`**: lee `bombaAgua`, `nebulizador` y `paradaEmergencia` fijados desde la Web o la App Android.
-   * Si `paradaEmergencia` es `true`, apaga inmediatamente ambos motores y muestra `PARADA EMERGENC.` en el LCD.
-
----
-
-## 🛠️ Instrucciones de Flasheo (Arduino IDE)
-
-1. Abre **Arduino IDE** (versión 2.x recomendada).
-2. Ve a **Archivo** > **Preferencias** y en *Gestor de URLs Adicionales de Tarjetas* añade:
-   ```text
-   https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json
-   ```
-3. En **Herramientas** > **Placa**, selecciona **ESP32 Dev Module**.
-4. Conecta el ESP32 por USB y selecciona el puerto COM correspondiente.
-5. Haz clic en **Subir (Upload)** y abre el **Monitor Serie** a `115200 baudios`.
-
-
-Qué incluye este firmware unificado:
-Tus sensores y pines reales (compatibles con Wi-Fi):
-DHT11 (sensor azul físico) en GPIO 15 (con comentario para cambiar a DHT22 si pruebas en Velxio).
-LDR (Luz) en GPIO 35 (ADC1).
-Humedad de Suelo movido a GPIO 34 (ADC1, evitando el GPIO 2 para que el Wi-Fi no bloquee la lectura).
-LCD 16x2 I2C (0x27) en SDA -> GPIO 21 / SCL -> GPIO 22.
-Resistencia a fallos: si el DHT falla una lectura puntual, conserva el último valor válido en lugar de congelar el bucle.
-Control híbrido (Autónomo + Remoto desde Web/Android):
-Motor DC 1 (GPIO 25 — Bomba): se enciende si la Web/App activa bombaAgua o si el suelo baja de 30%.
-Motor DC 2 (GPIO 27 — Nebulizador): se enciende si la Web/App activa nebulizador o si la temperatura supera 35.0°C.
-Piezo (GPIO 26): alarma sonora por calor crítico (> 35°C) o riesgo de helada (<= 0°C).
-Parada de Emergencia (paradaEmergencia): si la activas en la Web o Android, corta ambos motores y el buzzer al instante y muestra PARADA EMERGENC. en el LCD.
-Sincronización con Firebase (PATCH + GET):
-Publica los sensores cada 2 segundos en /telemetria/sicosis3dfx/actual.json usando PATCH (sin pisar otros campos) y lee los actuadores de /telemetria/sicosis3dfx/actuadores.json.
+### Paso a Hardware Físico Real
+1. Cambia `#define MODO_SIMULADOR` a `false` para activar las curvas de calibración de 3 puntos (`0%`, `50%`, `100%`) de sensores físicos reales.
+2. Configura `WIFI_SSID` y `WIFI_PASS` con una red **Wi-Fi 2.4 GHz**.
+3. Opcionalmente activa `#define DEBUG_CALIBRACION true` y abre el Monitor Serial a `115200` baudios para ajustar las constantes `SUELO_*` y `LUZ_*` según tu sustrato y LDR.
