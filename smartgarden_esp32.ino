@@ -30,7 +30,7 @@ const String NODO_ID       = "nodo_central_01";
 const String BACKEND_BASE  = "https://smart-garden-api-django.vercel.app";
 const String TELEMETRY_URL = BACKEND_BASE + "/api/iot/telemetry/";
 const String COMMANDS_URL  = BACKEND_BASE + "/api/iot/commands/?nodo=" + NODO_ID;
-const char*  IOT_API_KEY   = "IOT_API_KEY";
+const char*  IOT_API_KEY = "pziP3UQnhEHCgSuvc7BVdXbF29JwMOe8"; // Clave enviada en X-API-Key
 
 // --- CONFIGURACIÓN OLED SSD1306 (I2C: SDA=GPIO21, SCL=GPIO22) ---
 #define SCREEN_WIDTH  128

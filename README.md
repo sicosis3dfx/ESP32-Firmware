@@ -72,10 +72,20 @@ const char*  IOT_API_KEY   = "IOT_API_KEY"; // Reemplazar localmente con la clav
 * **Nunca** subas la clave real de `IOT_API_KEY` ni contraseñas reales de Wi-Fi (`WIFI_SSID` / `WIFI_PASS`) al repositorio Git ni al entregable académico.
 * En el código versionado se mantiene el placeholder `"IOT_API_KEY"`; al ejecutar en **Velxio** o flashear una placa física, reemplaza localmente la constante con tu clave configurada en Vercel.
 
+### Arquitectura 1:1 (Un Dispositivo por Maceta / Planta)
+* En el modelo de datos del sistema (`GardenModule` ↔ `UserPlant`), la vinculación es **1 a 1**: en un despliegue físico real corresponde a **un módulo ESP32 dedicado por cada maceta/planta**.
+* Este firmware tiene configurado `NODO_ID = "nodo_central_01"`, el cual se encuentra afiliado en la base de datos al módulo principal del usuario **`admin`**.
+* Para conectar una segunda planta física o una instancia adicional en el simulador (del mismo usuario o de otra cuenta), se debe registrar un nuevo `nodo_id` único en su `GardenModule` (por ejemplo, **`nodo_central_02`**) y actualizar únicamente la constante `NODO_ID` en esa placa, manteniendo la misma `IOT_API_KEY`.
+
 ### Paso a Hardware Físico Real
 1. Cambia `#define MODO_SIMULADOR` a `false` para activar las curvas de calibración de 3 puntos (`0%`, `50%`, `100%`) de sensores físicos reales.
 2. Configura `WIFI_SSID` y `WIFI_PASS` con una red **Wi-Fi 2.4 GHz**.
 3. Opcionalmente activa `#define DEBUG_CALIBRACION true` y abre el Monitor Serial a `115200` baudios para ajustar las constantes `SUELO_*` y `LUZ_*` según tu sustrato y LDR.
+
+### Diagnóstico de Logs TLS en Velxio (`-76` / `004C`)
+* En el Monitor Serial de Velxio (o Arduino IDE con *Core Debug Level* alto) pueden aparecer mensajes `[E][ssl_client.cpp:41] ... (-76) UNKNOWN ERROR CODE (004C)` seguidos de `[HTTP] POST telemetría -> Código: 201`.
+* **Es un comportamiento esperado e inofensivo:** El firmware usa intencionalmente `HTTP/1.0` + `Connection: close` para evitar cuelgues de sockets TLS en Velxio. Vercel cierra el socket inmediatamente al terminar de enviar la respuesta `200`/`201`, y `NetworkClientSecure` registra ese cierre al verificar `available()` tras leer el cuerpo.
+* Si deseas ocultar esos mensajes internos de diagnóstico al compilar en Arduino IDE, selecciona **Herramientas > Core Debug Level: None**.
 
 ---
 
