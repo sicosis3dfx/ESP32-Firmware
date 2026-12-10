@@ -28,7 +28,7 @@
 // --- INTERRUPTORES DE ENTORNO ---
 #define MODO_SIMULADOR          true             // true = Velxio | false = placa física
 #define DEBUG_CALIBRACION       false            // true = RAW ADC + payload en Serial (pausa HTTP)
-#define VALIDAR_CERTIFICADO_TLS (!MODO_SIMULADOR)// true = valida Root CA PEM (activar también en Velxio tras pegar PEM)
+#define VALIDAR_CERTIFICADO_TLS true// true = valida Root CA PEM (activar también en Velxio tras pegar PEM)
 #define PERMITIR_ENVIO_SIN_DHT  false            // Cambiar a true solo si /api/iot/telemetry/ acepta temp/humAmbiente null
 
 // --- CONFIGURACIÓN DE RED, NODO Y BACKEND (ZERO-LEAK) ---
@@ -38,7 +38,7 @@ const String NODO_ID       = "nodo_central_01";
 const String BACKEND_BASE  = "https://smart-garden-api-django.vercel.app";
 const String TELEMETRY_URL = BACKEND_BASE + "/api/iot/telemetry/";
 const String COMMANDS_URL  = BACKEND_BASE + "/api/iot/commands/?nodo=" + NODO_ID;
-const char*  IOT_API_KEY   = "IOT_API_KEY"; // Reemplazar localmente con la clave privada (X-API-Key)
+const char*  IOT_API_KEY   = "TU_IOT_API_KEY"; // Reemplazar localmente con la clave privada (X-API-Key)
 
 // --- CERTIFICADO RAÍZ PEM (ROOT CA DE VERCEL / ISRG ROOT X1) ---
 // Para placa física (o para activar VALIDAR_CERTIFICADO_TLS en Velxio),
@@ -46,7 +46,33 @@ const char*  IOT_API_KEY   = "IOT_API_KEY"; // Reemplazar localmente con la clav
 // en formato Base64 (.pem) y pégalo reemplazando las líneas dentro de R"EOF(...)EOF".
 const char* ROOT_CA_CERT = R"EOF(
 -----BEGIN CERTIFICATE-----
-PEGAR_AQUI_CERTIFICADO_ROOT_CA_EXPORTADO_DE_VERCEL
+MIIFCzCCAvOgAwIBAgIQf9niwtIEigR0tieibQhopzANBgkqhkiG9w0BAQsFADBH
+MQswCQYDVQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2VzIExM
+QzEUMBIGA1UEAxMLR1RTIFJvb3QgUjEwHhcNMjMxMjEzMDkwMDAwWhcNMjkwMjIw
+MTQwMDAwWjA7MQswCQYDVQQGEwJVUzEeMBwGA1UEChMVR29vZ2xlIFRydXN0IFNl
+cnZpY2VzMQwwCgYDVQQDEwNXUjEwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEK
+AoIBAQDPbjYWircr7kaYAx1TcA937qNLoHK+jyMtwkfGj1yN+T3mGo7uMyINyRFI
+uLBizvRpDXICfd7VJg/DbpvPfg7XIM/GkDujggbaOp3/bFa/3OlhlEXkabxPD8kT
+wK1hRHIggdAPK55oamJqj4oiV3lpK+IkM352YyxdvFFpfiMHsf92gfHuuFi1azUV
+76HmSCg5lzHZBx+Vp56uz5i8no2KA+Gwl01Qb5NMSh/4233xkJkVf+OW7e4xgepy
+PVId3yVkpQtwqp7oqLlHyKdaECVgb0Lh1z/njwzwwoNGMyDmS3cEdqFop10VGO/Y
+KHc1rQ6tRuRibuKq+MzvN34PJrMHAgMBAAGjgf4wgfswDgYDVR0PAQH/BAQDAgGG
+MB0GA1UdJQQWMBQGCCsGAQUFBwMBBggrBgEFBQcDAjASBgNVHRMBAf8ECDAGAQH/
+AgEAMB0GA1UdDgQWBBRmaUnU3iqckQPPiQ4kuA4wA26ILjAfBgNVHSMEGDAWgBTk
+rysmcRorSCeFL1JmLO/wiRNxPjA0BggrBgEFBQcBAQQoMCYwJAYIKwYBBQUHMAKG
+GGh0dHA6Ly9pLnBraS5nb29nL3IxLmNydDArBgNVHR8EJDAiMCCgHqAchhpodHRw
+Oi8vYy5wa2kuZ29vZy9yL3IxLmNybDATBgNVHSAEDDAKMAgGBmeBDAECATANBgkq
+hkiG9w0BAQsFAAOCAgEATuazCBEgkWAn+VGQTQIY7rjBidUihJfm1t/mTjo7KQR+
+3iDx4o2L06oeF0Q3wpKYpQgI/TeMqUlYMWQmZbWPE0PX8pfsVAE5E5tVOjh34bNA
+JwDPVnsZVJwzN3nw5BGQ7sxRspFzIcM/qbbTpNeXf9II4Wsk2+Tv6FSVFZUL3/0u
+HradbruDWjRQ4IZ7mYqKiEqk08dpOZ+TmBzwykEGy1/IXberb6Ap1SSnn2+RI7t6
+N/fqPCrwwFjp8kg1G6etRATGBaPYCx+GjJMFPX+k97Alvoj3/98SvqdegLPYEPjv
+xUclHpiKLD63NMmVarVQddIL6kOvTe5k0pnxRnR+mndGHIQc77TLbcZFeja56Pyn
+lSqmer578c7CBrPqo1BVmPyWUK+v6sGuzs7Mq7QQaxVs4710cI/MpPp1ovxMVt17
+ENKxLk34LpEKAKVmqwnzbHHRjhXNeCC984XDOwLEp0K4MzHl8ZOWJQAakCdVlFC+
+PyA3GP2JX/QLoqWNHGuN9c9vLObDhHVs/L+65De+OdnnjpFGI9xxtsNyRsyaHdFA
+f5z7ulOoXDXkHCCej/Ehs5docReNt16W2xbH/EBuirJrOzFE2rtALxksl1TdEjOf
+IKXOJfUqQeVI5+hA7V+n1+A/n7Npg0S+5ODytWh5XW54ccN1drJnMK54ttozh0c=
 -----END CERTIFICATE-----
 )EOF";
 
